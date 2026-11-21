@@ -21,14 +21,18 @@ disallowing specific shell commands.
 
 ## Quick Start
 
-1. Ensure you have Docker installed.
-2. Clone this repository.
-3. Add alias to your `~/.bashrc` or `~/.zshrc` file:
+1. Ensure you have Docker and [Go](https://go.dev/dl/) 1.24+ installed.
+2. Clone this repository and build the `pipod` binary:
+    ```bash
+    make build     # produces ./pipod in the repo root
+    ```
+3. Put it on your `PATH`: either run `make install` instead (installs into `~/go/bin`), copy `./pipod` anywhere
+   you like, or add an alias to your `~/.bashrc` or `~/.zshrc` file:
     ```bash
     alias pipod='/path/to/the/repo/pipod'
     ```
-   If you copy or symlink the script, keep the `pi/`, `claude/`, `codex/`, and `junie/` subdirectories next to it — each holds
-   that agent's `Dockerfile`, which the script builds from.
+   The binary is self-contained — the agents' Dockerfiles are embedded in it — so it can be copied or moved
+   without the rest of the repository. Rebuild it after pulling changes.
 4. Restart your shell or open a new terminal window.
 5. `cd` into a directory containing your project.
 6. (Optional) Run
@@ -133,14 +137,15 @@ Because the two modes use separate containers (`pipod-<slug>-nonet` for `--no-ne
 ## About the Docker Images
 
 The Docker images are separate for each agent and are all based on Ubuntu 26.04 (with a plan to stick to Ubuntu LTS releases). 
-They are built automatically by `./pipod` if they do not already exist. Passwordless sudo is enabled in the container to make dependency installation
+They are built automatically by `pipod` if they do not already exist. Passwordless sudo is enabled in the container to make dependency installation
 simple.
 
 I chose Ubuntu over Alpine to make it easier to run many different projects without compatibility surprises.
 
-`pi/Dockerfile` installs the `@earendil-works/pi-coding-agent` npm package, `claude/Dockerfile` installs `@anthropic-ai/claude-code`,
-`codex/Dockerfile` installs `@openai/codex`, and `junie/Dockerfile` installs `@jetbrains/junie` The script builds the right one based on
-whether you pass `claude`, `codex`, or `junie`. The images also all include `curl` and `git` and some agent-specific CLI tools.
+`images/pi/Dockerfile` installs the `@earendil-works/pi-coding-agent` npm package, `images/claude/Dockerfile` installs `@anthropic-ai/claude-code`,
+`images/codex/Dockerfile` installs `@openai/codex`, and `images/junie/Dockerfile` installs `@jetbrains/junie`. They are embedded
+into the `pipod` binary at build time, and pipod builds the right one based on whether you pass `claude`, `codex`, or `junie`
+(so after editing a Dockerfile, rebuild the binary with `make build`). The images also all include `curl` and `git` and some agent-specific CLI tools.
 
 
 ## Running Claude Code/Codex/Junie
@@ -249,15 +254,15 @@ or rebuild the image from scratch with `-r`. Note that recreating a container di
 
 
 ```bash
-./pipod update               # upgrade pi inside its existing container
-./pipod claude update        # upgrade Claude Code inside its existing container
-./pipod codex update         # upgrade Codex CLI inside its existing container
-./pipod junie update         # upgrade Junie inside its existing container
+pipod update               # upgrade pi inside its existing container
+pipod claude update        # upgrade Claude Code inside its existing container
+pipod codex update         # upgrade Codex CLI inside its existing container
+pipod junie update         # upgrade Junie inside its existing container
 
-./pipod --no-cache -r           # rebuild the pi image/container from scratch
-./pipod claude --no-cache -r    # rebuild the Claude Code image/container
-./pipod codex --no-cache -r     # rebuild the Codex image/container
-./pipod junie --no-cache -r     # rebuild the Junie image/container
+pipod --no-cache -r           # rebuild the pi image/container from scratch
+pipod claude --no-cache -r    # rebuild the Claude Code image/container
+pipod codex --no-cache -r     # rebuild the Codex image/container
+pipod junie --no-cache -r     # rebuild the Junie image/container
 ```
 
 I've only tested this on Linux; it may or may not work on macOS.
@@ -269,22 +274,21 @@ not running at the moment this command runs.
 
 ## Tests
 
-The `pipod` script is covered by [bats-core](https://github.com/bats-core/bats-core) tests under `tests/`. They
-exercise the argument parser (`parse_args`), per-agent setup (`select_agent`), the `--help` output, the `stop`
-and `update` commands, and end-to-end `--` argument forwarding through a mocked `docker` binary. The `package.json` for the suite
-lives under `tests/` too (not at the repo root) — it pins `bats` as a dev dependency so the tests are self-contained.
+pipod is covered by Go tests, with no dependencies beyond the Go toolchain. None of them need Docker.
 
 ```bash
-cd tests && npm install && npm test   # one-time install, then run every test
-# or, from the repo root:
-npm --prefix tests install
-npm --prefix tests test
+make test    # go test ./...
+make check   # gofmt + go vet + tests
 ```
 
-The mock-docker suites (`tests/stop.bats`, `tests/update.bats`, `tests/exec.bats`) do **not** require Docker to be installed — they shim
-`docker` with `tests/docker-mock`. The unit tests under `tests/parse_args.bats` and `tests/select_agent.bats` source
-`pipod` directly (a source-guard skips the main flow when sourced). Add new behavior to `pipod` by extracting it into
-a small function next to `parse_args`/`select_agent` and adding a `.bats` file alongside the others.
+* Each package under `internal/` has unit tests next to its code.
+* `internal/app` tests every command flow (session, `bash`, `stop`, `update`, `--no-network`, container creation,
+  mount-drift detection) in-process against `internal/docker/dockertest`, an in-memory fake Docker that records
+  every invocation.
+* `cmd/pipod` runs the real compiled binary against `cmd/pipod/testdata/docker-mock`, a fake `docker` executable
+  placed first on `PATH`, to cover what the in-process tests bypass.
+
+See `AGENTS.md` for the code layout and how to add an agent.
 
 ## Limitations
 

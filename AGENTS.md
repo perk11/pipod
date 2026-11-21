@@ -5,27 +5,36 @@
 [JetBrains Junie CLI](https://junie.jetbrains.com/) — inside an
 isolated Docker container: one persistent container per workspace directory, per agent (selected with the `claude`,
 `codex`, or `junie` subcommand). **This repo does not contain any agent's source.** Each agent is installed from npm (latest
-version) into the image built from its own `Dockerfile` under `pi/`, `claude/`, `codex/`, or `junie/`. The only code here is the
-`pipod` bash script and the four image definitions.
+version) into the image built from its own `Dockerfile` under `images/pi/`, `images/claude/`, `images/codex/`, or
+`images/junie/`. The only code here is the `pipod` Go program and the four image definitions, which are embedded into
+the binary (`go:embed`) so it runs without its source checkout.
 
 ## Repository layout
 
 | Path                                          | Role                                                                                                                                                       |
 |-----------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `pipod`                                       | Bash entrypoint: builds the selected image, manages the per-workspace container, bootstraps config, runs `pi`, `claude`, `codex`, or `junie`. Parameterized by `$AGENT`. |
-| `pi/Dockerfile`                               | Ubuntu-based image: Node 22 + `npm` (distro packages, not nodesource), `fd`, `ripgrep`, pi installed globally, a `ubuntu` user uid/gid-mapped to the host. |
-| `claude/Dockerfile`                           | Same base/user setup, plus `git` and `gh` (Claude Code's built-in GitHub workflows shell out to `gh`), `jq`, and `less`; no `fd` (Claude Code's Glob tool never shells out to it). Installs `@anthropic-ai/claude-code` globally. Used when invoked as `pipod claude`.                                      |
-| `codex/Dockerfile`                            | Same base/user setup, plus `git` (no `fd`/`ripgrep` — Codex has built-in search); installs `@openai/codex` globally. Used when invoked as `pipod codex`.            |
-| `junie/Dockerfile`                            | Same base/user setup, plus `git`, `curl`, `unzip`; installs `@jetbrains/junie` globally. Its postinstall downloads the platform binary into `~/.local/share/junie`, so the build forces `HOME=/home/ubuntu` so the launcher finds it at runtime (otherwise the build-as-root `HOME=/root` would put it in the wrong place). The build then runs `junie update` once to pre-download the latest release (the npm package is version-pinned and lags behind, so each container would otherwise auto-update and re-download the full binary on first run); the stale npm-pinned version is removed. Auto-update stays enabled. Used when invoked as `pipod junie`. |
-| `README.md`                                   | User-facing docs.                                                                                                                                          |
-| `tests/`                                      | bats-core test suite (run from this dir via `npm install && npm test`, or `npm --prefix tests test` from the repo root). `package.json` here pins `bats` as a dev dependency; `test_helper.bash` sources `pipod` (a source-guard skips the main flow when sourced); `parse_args.bats`/`select_agent.bats`/`host_timezone.bats` unit-test those functions; `help.bats` checks the `--help` output; `stop.bats`/`exec.bats` run pipod end-to-end against `docker-mock` (no Docker needed). |
+| `cmd/pipod/` | `main`: wires the real host (stdio, cwd, home, signals) into `app.App` and exits with its code. Its tests run the compiled binary against `testdata/docker-mock`, a fake `docker` executable. |
+| `internal/cli/` | Argument parsing into `cli.Options`, and the `--help` text. Pure; no I/O. |
+| `internal/agent/` | One declarative `agent.Spec` per agent (`pi.go`, `claude.go`, `codex.go`, `junie.go`) plus the registry. **Everything that differs between agents lives here**, as data. |
+| `internal/layout/` | Pure path arithmetic: workspace slug, container name, host state paths, and the bind-mount plan (`Layout.Binds`). |
+| `internal/docker/` | Typed client over the `docker` CLI (`Client`), behind the `Runner` interface. `dockertest/` is the in-memory fake `Runner` used by tests. |
+| `internal/state/` | Host-side `~/.pipod` preparation: legacy migration, root-ownership recovery, directory creation, config bootstrap. |
+| `internal/hostenv/` | Facts read from the host: timezone, git identity. |
+| `internal/app/` | Orchestration: the `stop`, `update`, and session flows (`lifecycle.go`, `session.go`), `--no-network` (`network.go`), and mount-drift detection (`drift.go`). |
+| `images/images.go` | Embeds the four build contexts; `WriteContext` materializes one into a temp dir for `docker build`. |
+| `images/pi/Dockerfile`                               | Ubuntu-based image: Node 22 + `npm` (distro packages, not nodesource), `fd`, `ripgrep`, pi installed globally, a `ubuntu` user uid/gid-mapped to the host. |
+| `images/claude/Dockerfile`                           | Same base/user setup, plus `git` and `gh` (Claude Code's built-in GitHub workflows shell out to `gh`), `jq`, and `less`; no `fd` (Claude Code's Glob tool never shells out to it). Installs `@anthropic-ai/claude-code` globally. Used when invoked as `pipod claude`.                                      |
+| `images/codex/Dockerfile`                            | Same base/user setup, plus `git` (no `fd`/`ripgrep` — Codex has built-in search); installs `@openai/codex` globally. Used when invoked as `pipod codex`.            |
+| `images/junie/Dockerfile`                            | Same base/user setup, plus `git`, `curl`, `unzip`; installs `@jetbrains/junie` globally. Its postinstall downloads the platform binary into `~/.local/share/junie`, so the build forces `HOME=/home/ubuntu` so the launcher finds it at runtime (otherwise the build-as-root `HOME=/root` would put it in the wrong place). The build then runs `junie update` once to pre-download the latest release (the npm package is version-pinned and lags behind, so each container would otherwise auto-update and re-download the full binary on first run); the stale npm-pinned version is removed. Auto-update stays enabled. Used when invoked as `pipod junie`. |
+| `Makefile` | `make build` (→ `./pipod`), `make install`, `make test`, `make check` (gofmt + vet + tests). |
+| `README.md` | User-facing docs. |
 
 All four images install `openssh-client`. It is only a *Recommends* of `git`, which the `--no-install-recommends`
 builds drop, so without it `ssh://` and `git@` remotes can't be fetched or pushed from any container. They also all
 install `tzdata` (with `DEBIAN_FRONTEND=noninteractive`, which skips its region prompt), so the `TZ` that `pipod` sets
 resolves for glibc tools (`date`, git, python), not just Node.
 
-> **All pipod state lives outside the repo**, at `~/.pipod/` on the host (`$CONFIG_DIR` in the script). (On first run
+> **All pipod state lives outside the repo**, at `~/.pipod/` on the host (`layout.StateDir`; written `$CONFIG_DIR` below). (On first run
 > after the upgrade from the pre-split `~/.pi/pipod/`, pipod moves that directory to `~/.pipod/` once.) For pi the
 > whole `$CONFIG_DIR` is mounted into the container as `/home/ubuntu/.pi`; its `agent/{models,auth,settings}.json`
 > hold pi's models, API keys, and behavior, bootstrapped from the host's `~/.pi/agent/` on first run. For Claude Code
@@ -54,18 +63,16 @@ resolves for glibc tools (`date`, git, python), not just Node.
 
 ## How `pipod` works
 
-Most logic is agent-agnostic; the per-agent differences are captured in a block that sets `$IMAGE_TAG`,
-`$CONTAINER_PREFIX`, `$BUILD_DIR`, the mount source/dest pairs, `$AGENT_ENV_VAR`, the bootstrap file set, and
-`$RUN_CMD`. Values below are for the default (`pi`) agent unless a `claude`-, `codex`-, or `junie`-specific note is given.
+All logic is agent-agnostic; the per-agent differences are captured in that agent's `agent.Spec` (image tag,
+container prefix, config/override/data mounts, env, bootstrap file set, run and update commands). Values below are for the default (`pi`) agent unless a `claude`-, `codex`-, or `junie`-specific note is given.
 
 - **Container name**: `pipod-<sanitized_workspace_path>` (or `pipod-claude-<sanitized_workspace_path>` for Claude
   Code, `pipod-codex-<sanitized_workspace_path>` for Codex, or `pipod-junie-<sanitized_workspace_path>` for Junie), with a `-nonet` suffix under `--no-network`, derived
   from the invocation directory (`WORKSPACE_DIR="$(pwd)"`). Network mode and agent are both encoded in the name, so
   each workspace has up to eight independent containers (pi/claude/codex/junie × net/nonet) that share workspace & config but
-  keep their own installed packages; switching `-nn`, `claude`, `codex`, or `junie` just uses the other container. `PROJECT_DIR`
-  is where the `pipod` script lives.
+  keep their own installed packages; switching `-nn`, `claude`, `codex`, or `junie` just uses the other container.
 - **Mounts** (set at `docker run`):
-    - `$WORKSPACE_DIR` → `/workspace` (project files; also the work dir)
+    - the invocation directory → `/workspace` (project files; also the work dir)
     - Shared config home (identical across every workspace): pi `$CONFIG_DIR` (`$HOME/.pipod`) → `/home/ubuntu/.pi`
       (settings, models, auth, skills); Claude `$CONFIG_DIR/claude` → `/home/ubuntu/.claude` (settings, CLAUDE.md,
       skills, agents, plugins, `.credentials.json`); Codex `$CONFIG_DIR/codex` → `/home/ubuntu/.codex` (`config.toml`,
@@ -101,16 +108,27 @@ Most logic is agent-agnostic; the per-agent differences are captured in a block 
   `CODEX_HOME=/home/ubuntu/.codex` plus `CODEX_SQLITE_HOME=/home/ubuntu/.codex/state`; Junie sets **no** env var — it
   has no documented config-dir override, so it uses its default `~/.junie` (which is `/home/ubuntu/.junie` in the
   container) and `~/.local/share/junie` for the binary/versions (baked into the image, not bind-mounted). Every agent also gets
-  `TZ=<host IANA zone>` at `docker run` (from `host_timezone`: a non-path `$TZ`, else the `/etc/localtime` symlink
+  `TZ=<host IANA zone>` at `docker run` (from `hostenv.Timezone`: a non-path `$TZ`, else the `/etc/localtime` symlink
   target, else `/etc/timezone`; omitted if none resolves). It's captured once at creation, so a changed host timezone
   needs `-r`. Claude Code's `~/.claude.json`
   (app state/per-project trust) is **not** relocatable via `CLAUDE_CONFIG_DIR`; it lives in `$HOME` inside the
   container, and since containers are per-workspace each workspace keeps its own (auth persists through the shared
   `.credentials.json`).
+- **Git identity**: before every session or shell, `syncGitIdentity` (`internal/app`) checks for `~/.gitconfig` in the container and
+  does nothing if it exists. Otherwise it runs `git config --global` there for the host's `user.name`/`user.email`, read
+  from the workspace dir so repo-local and `includeIf` config apply. Its own write creates the file, so this normally
+  happens once per container, and a changed host identity isn't picked up until the file is removed. It uses global
+  config rather than `GIT_AUTHOR_*`/`GIT_COMMITTER_*` so that the config of repos inside the container still wins. The
+  rest of the host's git config isn't copied.
 - **User**: runs as `ubuntu`, uid/gid remapped to the host user via `--build-arg HOST_UID`/`HOST_GID`, so files written
   in the container are owned by the host user.
-- **Reuse vs recreate**: `./pipod` reuses an existing container for the workspace/agent (`docker start` + `docker
-  exec`); `./pipod -r` force-recreates it. The image is rebuilt on every run (layer-cached, so cheap when unchanged).
+- **Reuse vs recreate**: `pipod` reuses an existing container for the workspace/agent (`docker start` + `docker
+  exec`); `pipod -r` force-recreates it. The image is built whenever a container is created (layer-cached, so cheap
+  when unchanged), not when one is reused. A reused container whose mounts no longer match what pipod would create
+  (`drift.go`) triggers a prompt to recreate it.
+- **Exit code and auto-stop**: pipod exits with the agent's (or shell's, or updater's) exit code. After a session
+  ends, whatever its exit code, the container is stopped in the background if only its idle processes (init +
+  `sleep`) remain.
 - **Config bootstrap**: on run, missing essential files are copied from the host with `localhost`/`127.0.0.1`
   rewritten to `host.docker.internal`. pi: `models.json`/`auth.json` from `~/.pi/agent/`. Claude: `.credentials.json`
   (auth)/`settings.json` from `~/.claude/`. Codex: `auth.json` (auth)/`config.toml` from `~/.codex/`. Junie:
@@ -131,8 +149,8 @@ in two scenarios: first container creation, **and** reusing an existing containe
 Docker then recreates the missing bind sources as root on `docker start`, and the (previously create-only) ownership fix
 never ran.
 
-`pipod` therefore runs `prepare_config` on **every** invocation, before both `docker run` and `docker start`. It first
-`chown`s any root-owned subtree under `~/.pipod` back to the invoking user (`recover_root_owned` scans the config root
+`pipod` therefore runs `state.Prepare` on **every** session invocation, before both `docker run` and `docker start`. It first
+`chown`s any root-owned subtree under `~/.pipod` back to the invoking user (`recoverOwnership` scans the config root
 and `chown -R`s each root-owned entry it finds — covering both ancestors that would block `mkdir -p` and stale descendants
 from older mount layouts — via `sudo -n` if available, else exits with the exact command to run), then `mkdir -p`s the
 shared config dir (`~/.pipod/agent` for pi, `~/.pipod/claude` for Claude, `~/.pipod/codex` for Codex, `~/.pipod/junie` for Junie) and that agent's
@@ -141,19 +159,55 @@ Codex; `file-history/` for Claude; `log/` for Junie; plus the `history.jsonl` fi
 config (`models.json`/`auth.json` for pi; `.credentials.json`/`settings.json` for Claude; `auth.json`/`config.toml` for
 Codex; `config.json`/`settings.json`/`allowlist.json`/`secure_credentials.json` for Junie) from the host if missing.
 
+## Architecture
+
+Dependencies point one way: `cmd/pipod` → `app` → {`cli`, `agent`, `layout`, `state`, `hostenv`, `docker`, `images`}.
+The leaf packages don't know about each other, except that `cli` and `layout` read `agent.Spec`, `state` takes a
+`layout.Layout`, and `layout` uses the
+`docker.Bind` type.
+
+Rules that keep this maintainable:
+
+- **Standard library only.** No third-party modules; Docker is driven through its CLI, not the Engine SDK. That keeps
+  the build trivial and makes pipod honor the user's Docker contexts and credential helpers. Don't add a dependency
+  without a strong reason.
+- **Agent differences are data, not code.** If a change needs `if agent == …` outside `internal/agent`, add a field to
+  `agent.Spec` instead. To add an agent: add `internal/agent/<key>.go`, list it in `registry`, add
+  `images/<key>/Dockerfile`, list the directory in the `go:embed` line of `images/images.go`, and add its subcommand
+  to the usage text in `internal/cli`. `TestSpecInvariants` checks the rest.
+- **All side effects go through `app.App`'s fields** (`Docker`, stdio, `RunHost`, `GitIdentity`, `Sleep`, paths). No
+  package reads `os.Args`, the environment, or the cwd except `app.New`. This is what lets every flow be tested
+  in-process against `dockertest.Fake`.
+- **Every docker command line is built in `internal/docker/client.go`.** `app` calls typed methods and never
+  assembles docker arguments itself.
+- **`layout.Slug` and the container-name scheme are a compatibility contract**: existing containers and state
+  directories are keyed by them. Changing either orphans users' containers and session history.
+
+## Development
+
+```bash
+make build   # go build -o pipod ./cmd/pipod
+make test    # go test ./...   (no Docker needed)
+make check   # gofmt + go vet + tests; run before committing
+```
+
+Test a behavior change at the lowest level that can see it: pure logic in its own package, a flow in
+`internal/app/app_test.go` against the fake Docker. `cmd/pipod` tests only cover what in-process tests can't (main's
+wiring, spawning a real `docker` process); keep them few.
+
 ## Commands
 
 ```bash
-./pipod             # build pi image, reuse or create container, run pi
-./pipod -r          # force recreate the pi container (image rebuilt from cache)
-./pipod claude      # use the Claude Code image/container instead, run claude
-./pipod claude -r   # force recreate the Claude container
-./pipod codex       # use the Codex image/container instead, run codex
-./pipod codex -r    # force recreate the Codex container
-./pipod junie       # use the Junie image/container instead, run junie
-./pipod junie -r    # force recreate the Junie container
-./pipod bash        # shell inside the pi container (add `claude`, `codex`, or `junie` for the others)
-./pipod update      # upgrade pi inside its existing container via `sudo -H pi update --self` (add `claude`/`codex`/`junie`
+pipod             # build pi image, reuse or create container, run pi
+pipod -r          # force recreate the pi container (image rebuilt from cache)
+pipod claude      # use the Claude Code image/container instead, run claude
+pipod claude -r   # force recreate the Claude container
+pipod codex       # use the Codex image/container instead, run codex
+pipod codex -r    # force recreate the Codex container
+pipod junie       # use the Junie image/container instead, run junie
+pipod junie -r    # force recreate the Junie container
+pipod bash        # shell inside the pi container (add `claude`, `codex`, or `junie` for the others)
+pipod update      # upgrade pi inside its existing container via `sudo -H pi update --self` (add `claude`/`codex`/`junie`
                     # for the others: `sudo -H claude update`/`sudo -H codex update`/`junie update`). pi/claude/codex
                     # are global npm installs under root-owned /usr/local, so they self-update as root (sudo -H,
                     # HOME pinned to /root so npm's cache doesn't become root-owned in the mounted user home);

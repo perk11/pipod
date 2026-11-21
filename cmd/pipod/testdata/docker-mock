@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# A fake `docker` executable for testing the real pipod binary end to end. Logs
+# every call to $DOCKER_MOCK_LOG and replies to the small subset of subcommands
+# pipod uses.
+#
+# Behavior is controlled by env vars read at call time:
+#   DOCKER_MOCK_LOG     file to append "<subcmd> <args...>" lines to
+#   DOCKER_MOCK_STATE   "running" | "exited" | "paused" | "created" | "dead"
+#                       | "missing" (default; makes `inspect` exit 1)
+#   DOCKER_MOCK_TOP_N   number of lines `docker top` should report (default 1,
+#                       below the idle threshold — triggers auto-stop)
+#   DOCKER_MOCK_INIT    "true" | "false" reported as HostConfig.Init by
+#                       `docker inspect` (default true, a container
+#                       created with --init: idle = init + sleep = 2; false
+#                       simulates a legacy pre---init container, idle = 1)
+#   DOCKER_MOCK_GIT_FAIL  "true" makes `docker exec <name> git ...` exit 1, as in
+#                       a container without git
+#   DOCKER_MOCK_GITCONFIG  "true" makes `docker exec <name> test ...` exit 0, as
+#                       in a container that already has ~/.gitconfig (default: exit 1)
+#   DOCKER_MOCK_SESSION_EXIT  exit status of the session exec, i.e. `docker exec
+#                       -it|-i ...` (default 0)
+#
+# Only the forms of each subcommand that pipod actually invokes are handled;
+# anything else is logged and exits 0 so unexpected calls surface in the log.
+
+LOG="${DOCKER_MOCK_LOG:-/dev/null}"
+STATE="${DOCKER_MOCK_STATE:-missing}"
+TOP_N="${DOCKER_MOCK_TOP_N:-1}"
+INIT="${DOCKER_MOCK_INIT:-true}"
+log() {
+    # NUL-separated args, separator BETWEEN (not after) so awk's NF reflects
+    # the real arg count (a trailing NUL would create a phantom empty field).
+    # Bash variables can't hold NUL, so emit it via printf's \0 escape.
+    {
+        printf '%s' "$1"
+        shift
+        local _arg
+        for _arg in "$@"; do
+            printf '\0%s' "$_arg"
+        done
+        printf '\n'
+    } >> "$LOG"
+}
+
+# All args joined by spaces; the leading token is the subcommand.
+subcmd="${1:-}"
+[ $# -gt 0 ] && shift
+log "$subcmd" "$@"
+
+case "$subcmd" in
+    inspect)
+        # `docker inspect --type container <name>` — the only form pipod uses.
+        # Replies with the JSON subset pipod reads; Mounts is empty, so drift
+        # detection has nothing to compare and skips the recreate prompt.
+        if [ "${1:-}" = "--type" ] && [ "${2:-}" = "container" ]; then
+            if [ "$STATE" = "missing" ]; then
+                echo "Error: No such object: ${3:-}" >&2
+                exit 1
+            fi
+            printf '[{"State":{"Status":"%s"},"HostConfig":{"Init":%s},"Mounts":[]}]\n' "$STATE" "$INIT"
+            exit 0
+        fi
+        exit 1
+        ;;
+    kill|start|unpause|pause|rm)
+        exit 0
+        ;;
+    top)
+        # Mimic `docker top <name> -o pid` header + $TOP_N data rows.
+        printf 'PID\n'
+        i=0
+        while [ "$i" -lt "$TOP_N" ]; do
+            printf '%s\n' "$((1000 + i))"
+            i=$((i + 1))
+        done
+        exit 0
+        ;;
+    exec)
+        # The session exec carries -it/-i; everything else (network probes, git
+        # identity sync) is a plain `docker exec <name> <cmd...>`.
+        case "${1:-}" in
+            -it|-i) exit "${DOCKER_MOCK_SESSION_EXIT:-0}" ;;
+        esac
+        if [ "${DOCKER_MOCK_GIT_FAIL:-}" = "true" ] && [ "${2:-}" = "git" ]; then
+            exit 1
+        fi
+        if [ "${2:-}" = "test" ]; then
+            [ "${DOCKER_MOCK_GITCONFIG:-}" = "true" ]
+            exit $?
+        fi
+        exit 0
+        ;;
+    build|run|network)
+        exit 0
+        ;;
+    "")
+        exit 0
+        ;;
+    *)
+        # Unknown subcommand: succeed but log, so a test asserting "no extra
+        # docker calls" can spot it.
+        exit 0
+        ;;
+esac
