@@ -18,11 +18,11 @@ func recoverOwnership(root string, h Host) error {
 		return nil
 	}
 	owner := fmt.Sprintf("%d:%d", h.UID, h.GID)
-	if h.Run("sudo", "-n", "true") != nil {
+	if h.Run(nil, "sudo", "-n", "true") != nil {
 		return fmt.Errorf("'%s' has root-owned entries; run: sudo chown -R %s \"%s\"", root, owner, root)
 	}
 	for _, entry := range foreign {
-		if err := h.Run("sudo", "chown", "-R", owner, entry); err != nil {
+		if err := h.Run(h.Out, "sudo", "chown", "-R", owner, entry); err != nil {
 			return fmt.Errorf("chown %s: %w", entry, err)
 		}
 	}

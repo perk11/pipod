@@ -3,6 +3,7 @@
 package dockertest
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -27,11 +28,16 @@ type Fake struct {
 	// Exec decides the exit status of `docker exec`; cmd is the command run
 	// inside the container. Nil means every exec succeeds.
 	Exec func(cmd []string, stdio docker.Stdio) int
-	// Fail maps a docker subcommand to the exit status it should fail with.
-	Fail map[string]int
+	// Fail maps a docker subcommand to the exit status it should fail with,
+	// and FailStderr is what such a failure prints on stderr.
+	Fail       map[string]int
+	FailStderr string
 	// Before, if set, runs ahead of every invocation, so tests can observe the
 	// moment of a call or change the simulated state over time.
 	Before func(f *Fake, args []string)
+
+	// Dockerfile is what the last `docker build` read from stdin.
+	Dockerfile []byte
 
 	mu    sync.Mutex
 	calls [][]string
@@ -81,19 +87,24 @@ func splitExec(args []string) (flags []string, name string, cmd []string) {
 	return args[:i], args[i], args[i+1:]
 }
 
-func (f *Fake) Output(args ...string) ([]byte, error) {
+func (f *Fake) Output(ctx context.Context, args ...string) ([]byte, error) {
 	var out strings.Builder
-	err := f.Run(docker.Stdio{Out: &out}, args...)
+	err := f.Run(ctx, docker.Stdio{Out: &out}, args...)
 	return []byte(out.String()), err
 }
 
 func (f *Fake) Start(args ...string) error {
-	return f.Run(docker.Stdio{}, args...)
+	return f.Run(context.Background(), docker.Stdio{}, args...)
 }
 
-func (f *Fake) Run(stdio docker.Stdio, args ...string) error {
+// Like the real runner, Run starts nothing once ctx has ended, and a command
+// during which ctx ends (in Before) fails with the context's error.
+func (f *Fake) Run(ctx context.Context, stdio docker.Stdio, args ...string) error {
 	if len(args) == 0 {
 		return errors.New("docker called with no arguments")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	f.mu.Lock()
 	f.calls = append(f.calls, slices.Clone(args))
@@ -102,8 +113,11 @@ func (f *Fake) Run(stdio docker.Stdio, args ...string) error {
 	if f.Before != nil {
 		f.Before(f, args)
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if code, ok := f.Fail[args[0]]; ok {
-		return &docker.ExitError{Code: code}
+		return &docker.ExitError{Code: code, Stderr: f.FailStderr}
 	}
 	out := stdio.Out
 	if out == nil {
@@ -111,9 +125,14 @@ func (f *Fake) Run(stdio docker.Stdio, args ...string) error {
 	}
 	switch args[0] {
 	case "inspect":
-		return f.inspect(out)
+		return f.inspect(out, args[len(args)-1])
 	case "top":
 		return f.top(out)
+	case "build":
+		f.Dockerfile = nil
+		if stdio.In != nil {
+			f.Dockerfile, _ = io.ReadAll(stdio.In)
+		}
 	case "run":
 		f.create(args[1:])
 	case "start", "unpause":
@@ -141,9 +160,9 @@ func (f *Fake) Run(stdio docker.Stdio, args ...string) error {
 	return nil
 }
 
-func (f *Fake) inspect(out io.Writer) error {
+func (f *Fake) inspect(out io.Writer, name string) error {
 	if f.Container == nil {
-		return &docker.ExitError{Code: 1}
+		return &docker.ExitError{Code: 1, Stderr: "Error response from daemon: No such container: " + name}
 	}
 	type mount struct{ Source, Destination string }
 	mounts := []mount{}
@@ -159,7 +178,7 @@ func (f *Fake) inspect(out io.Writer) error {
 
 func (f *Fake) top(out io.Writer) error {
 	if f.Container == nil || f.Container.Status != docker.StatusRunning {
-		return &docker.ExitError{Code: 1}
+		return &docker.ExitError{Code: 1, Stderr: "Error response from daemon: container is not running"}
 	}
 	io.WriteString(out, "PID\n")
 	for i := 0; i < f.Processes; i++ {
@@ -192,7 +211,7 @@ func (f *Fake) network(out io.Writer, args []string) error {
 	case "inspect":
 		n, ok := f.Networks[name]
 		if !ok {
-			return &docker.ExitError{Code: 1}
+			return &docker.ExitError{Code: 1, Stderr: "Error response from daemon: network " + name + " not found"}
 		}
 		return json.NewEncoder(out).Encode([]map[string]any{{
 			"Internal": n.Internal,

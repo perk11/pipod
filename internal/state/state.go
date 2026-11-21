@@ -4,9 +4,11 @@
 package state
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"syscall"
 
 	"github.com/perk11/pipod/internal/layout"
 )
@@ -17,19 +19,44 @@ type Host struct {
 	Out io.Writer
 	UID int
 	GID int
-	// Run executes a host command (sudo, when ownership needs repair).
-	Run func(name string, args ...string) error
+	// Run executes a host command (sudo, when ownership needs repair), sending
+	// what it prints on stderr to the given writer; nil discards it.
+	Run func(stderr io.Writer, name string, args ...string) error
 }
+
+// Replaced in tests, which can't count on having a second filesystem.
+var rename = os.Rename
 
 // MigrateLegacy moves state from its pre-split location (~/.pi/pipod, inside
 // the host's own pi config) to ~/.pipod, once.
-func MigrateLegacy(home string, out io.Writer) error {
+func MigrateLegacy(home string, h Host) error {
 	current, legacy := layout.StateDir(home), layout.LegacyStateDir(home)
 	if exists(current) || !isDir(legacy) {
 		return nil
 	}
-	fmt.Fprintf(out, "pipod: relocating state %s -> %s\n", legacy, current)
-	return os.Rename(legacy, current)
+	fmt.Fprintf(h.Out, "pipod: relocating state %s -> %s\n", legacy, current)
+	err := rename(legacy, current)
+	if !errors.Is(err, syscall.EXDEV) {
+		return err
+	}
+	// The two are on different filesystems (say ~/.pi is a symlink to another
+	// disk), where nothing can be renamed across. The copy is made under
+	// another name first, so that one cut short is never taken for migrated
+	// state, and the original is only removed once the copy is in place.
+	staging := current + ".migrating"
+	if err := os.RemoveAll(staging); err != nil {
+		return err
+	}
+	if err := h.Run(h.Out, "cp", "-a", legacy, staging); err != nil {
+		return fmt.Errorf("copying %s to %s: %w", legacy, staging, err)
+	}
+	if err := os.Rename(staging, current); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(legacy); err != nil {
+		fmt.Fprintf(h.Out, "pipod: warning: state was copied to %s, but the old copy couldn't be removed: %v\n", current, err)
+	}
+	return nil
 }
 
 // Prepare gets the host side ready for the container to be created or started.
@@ -66,8 +93,17 @@ func Prepare(l layout.Layout, h Host) error {
 }
 
 func ensureFile(path string) error {
-	if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() {
+	fi, err := os.Stat(path)
+	if err == nil && fi.Mode().IsRegular() {
 		return nil
+	}
+	// Docker creates a missing bind source as a directory, even one that was to
+	// be mounted as a file. Only an empty directory is removed, so nothing a
+	// user put there is lost.
+	if err == nil && fi.IsDir() {
+		if err := os.Remove(path); err != nil {
+			return fmt.Errorf("a file belongs where this directory is: %w", err)
+		}
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {

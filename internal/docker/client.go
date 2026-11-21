@@ -2,8 +2,12 @@ package docker
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"strings"
 )
 
 // Container states as reported by `docker inspect`.
@@ -38,72 +42,107 @@ type Client struct {
 	Runner Runner
 }
 
-// Inspect returns the named container, or false if it doesn't exist.
-func (c Client) Inspect(name string) (Container, bool) {
+// Inspect returns the named container; exists is false if there is none. Not
+// being able to find out (daemon down, no permission) is an error instead,
+// carrying docker's own message.
+func (c Client) Inspect(ctx context.Context, name string) (ctr Container, exists bool, err error) {
 	var parsed []struct {
 		State      struct{ Status string }
 		HostConfig struct{ Init *bool }
 		Mounts     []struct{ Source, Destination string }
 	}
-	if !c.inspectJSON(&parsed, "inspect", "--type", "container", name) || len(parsed) == 0 {
-		return Container{}, false
+	if err := c.inspectJSON(ctx, &parsed, "inspect", "--type", "container", name); err != nil {
+		return Container{}, false, fmt.Errorf("inspecting container %s: %w", name, err)
+	}
+	if len(parsed) == 0 {
+		return Container{}, false, nil
 	}
 	p := parsed[0]
-	ctr := Container{Status: p.State.Status, Init: p.HostConfig.Init != nil && *p.HostConfig.Init}
+	ctr = Container{Status: p.State.Status, Init: p.HostConfig.Init != nil && *p.HostConfig.Init}
 	for _, m := range p.Mounts {
 		ctr.Mounts = append(ctr.Mounts, Bind{Source: m.Source, Dest: m.Destination})
 	}
-	return ctr, true
+	return ctr, true, nil
 }
 
-// InspectNetwork returns the named network, or false if it doesn't exist.
-func (c Client) InspectNetwork(name string) (Network, bool) {
+// InspectNetwork is Inspect for a network.
+func (c Client) InspectNetwork(ctx context.Context, name string) (n Network, exists bool, err error) {
 	var parsed []struct {
 		Internal bool
 		IPAM     struct{ Config []struct{ Gateway string } }
 	}
-	if !c.inspectJSON(&parsed, "network", "inspect", name) || len(parsed) == 0 {
-		return Network{}, false
+	if err := c.inspectJSON(ctx, &parsed, "network", "inspect", name); err != nil {
+		return Network{}, false, fmt.Errorf("inspecting network %s: %w", name, err)
 	}
-	n := Network{Internal: parsed[0].Internal}
+	if len(parsed) == 0 {
+		return Network{}, false, nil
+	}
+	n = Network{Internal: parsed[0].Internal}
 	for _, cfg := range parsed[0].IPAM.Config {
 		if cfg.Gateway != "" {
 			n.Gateway = cfg.Gateway
 			break
 		}
 	}
-	return n, true
+	return n, true, nil
 }
 
-func (c Client) inspectJSON(into any, args ...string) bool {
-	out, err := c.Runner.Output(args...)
-	return err == nil && json.Unmarshal(out, into) == nil
-}
-
-// ProcessCount is the number of processes inside the container, or 0 if they
-// can't be listed (e.g. the container isn't running).
-func (c Client) ProcessCount(name string) int {
-	out, err := c.Runner.Output("top", name, "-o", "pid")
+// inspectJSON decodes the output of an inspect command. An object that doesn't
+// exist is not an error; it leaves into as it was.
+func (c Client) inspectJSON(ctx context.Context, into any, args ...string) error {
+	out, err := c.Runner.Output(ctx, args...)
+	if isNotFound(err) {
+		return nil
+	}
 	if err != nil {
-		return 0
+		return err
+	}
+	if err := json.Unmarshal(out, into); err != nil {
+		return fmt.Errorf("unexpected output from docker: %w", err)
+	}
+	return nil
+}
+
+// docker exits with the same status whether the object doesn't exist or it
+// couldn't find out, so only its message tells the two apart: "No such
+// container: x", "No such object: x", "network x not found".
+func isNotFound(err error) bool {
+	var exit *ExitError
+	if !errors.As(err, &exit) {
+		return false
+	}
+	msg := strings.ToLower(exit.Stderr)
+	return strings.Contains(msg, "no such") || strings.Contains(msg, "not found")
+}
+
+// ProcessCount is the number of processes inside the container. It fails if
+// they can't be listed, e.g. because the container isn't running.
+func (c Client) ProcessCount(ctx context.Context, name string) (int, error) {
+	out, err := c.Runner.Output(ctx, "top", name, "-o", "pid")
+	if err != nil {
+		return 0, fmt.Errorf("listing the processes in %s: %w", name, err)
 	}
 	lines := bytes.Count(out, []byte("\n"))
 	if len(out) > 0 && out[len(out)-1] != '\n' {
 		lines++
 	}
 	// The first line is the column header.
-	return max(lines-1, 0)
+	return max(lines-1, 0), nil
 }
 
 type BuildOptions struct {
-	Tag        string
-	ContextDir string
+	Tag string
+	// Dockerfile is the whole image definition. It is fed to docker on stdin,
+	// so the build has no context directory: nothing can be COPYed into the
+	// image, and nothing needs to exist on a filesystem docker can see.
+	Dockerfile []byte
 	NoCache    bool
 	// Args are --build-arg NAME=VALUE pairs.
 	Args []string
 }
 
-func (c Client) Build(stdio Stdio, o BuildOptions) error {
+// Build builds an image, writing docker's progress to output.
+func (c Client) Build(ctx context.Context, output io.Writer, o BuildOptions) error {
 	args := []string{"build"}
 	if o.NoCache {
 		args = append(args, "--no-cache")
@@ -111,8 +150,8 @@ func (c Client) Build(stdio Stdio, o BuildOptions) error {
 	for _, a := range o.Args {
 		args = append(args, "--build-arg", a)
 	}
-	args = append(args, "-t", o.Tag, o.ContextDir)
-	return c.Runner.Run(stdio, args...)
+	args = append(args, "-t", o.Tag, "-")
+	return c.Runner.Run(ctx, Stdio{In: bytes.NewReader(o.Dockerfile), Out: output, Err: output}, args...)
 }
 
 type CreateOptions struct {
@@ -133,7 +172,7 @@ type CreateOptions struct {
 // with Exec. --init puts Docker's bundled init at PID 1, ahead of the sleep, so
 // processes orphaned by finished exec sessions get reaped instead of piling up
 // as zombies under a sleep that never waits.
-func (c Client) CreateIdle(stderr io.Writer, o CreateOptions) error {
+func (c Client) CreateIdle(ctx context.Context, stderr io.Writer, o CreateOptions) error {
 	args := []string{"run", "-d", "--name", o.Name, "--init", "--entrypoint", "sleep"}
 	for _, h := range o.AddHosts {
 		args = append(args, "--add-host="+h)
@@ -148,21 +187,21 @@ func (c Client) CreateIdle(stderr io.Writer, o CreateOptions) error {
 		args = append(args, "-v", b.Source+":"+b.Dest)
 	}
 	args = append(args, "-w", o.Workdir, o.Image, "infinity")
-	return c.Runner.Run(Stdio{Err: stderr}, args...)
+	return c.Runner.Run(ctx, Stdio{Err: stderr}, args...)
 }
 
-func (c Client) Start(stderr io.Writer, name string) error {
-	return c.Runner.Run(Stdio{Err: stderr}, "start", name)
+func (c Client) Start(ctx context.Context, stderr io.Writer, name string) error {
+	return c.Runner.Run(ctx, Stdio{Err: stderr}, "start", name)
 }
 
-func (c Client) Unpause(stderr io.Writer, name string) error {
-	return c.Runner.Run(Stdio{Err: stderr}, "unpause", name)
+func (c Client) Unpause(ctx context.Context, stderr io.Writer, name string) error {
+	return c.Runner.Run(ctx, Stdio{Err: stderr}, "unpause", name)
 }
 
 // Kill stops the container immediately. Failure is ignored: the container is
 // either already stopped or gone.
-func (c Client) Kill(name string) {
-	_ = c.Runner.Run(Stdio{}, "kill", name)
+func (c Client) Kill(ctx context.Context, name string) {
+	_ = c.Runner.Run(ctx, Stdio{}, "kill", name)
 }
 
 // KillDetached is Kill without waiting for docker to finish.
@@ -171,8 +210,8 @@ func (c Client) KillDetached(name string) {
 }
 
 // Remove force-removes the container, ignoring failure.
-func (c Client) Remove(name string) {
-	_ = c.Runner.Run(Stdio{}, "rm", "-f", name)
+func (c Client) Remove(ctx context.Context, name string) {
+	_ = c.Runner.Run(ctx, Stdio{}, "rm", "-f", name)
 }
 
 type ExecOptions struct {
@@ -182,7 +221,7 @@ type ExecOptions struct {
 
 // Exec runs cmd inside the container attached to stdio. The command's own
 // non-zero exit status comes back as *ExitError.
-func (c Client) Exec(stdio Stdio, name string, o ExecOptions, cmd ...string) error {
+func (c Client) Exec(ctx context.Context, stdio Stdio, name string, o ExecOptions, cmd ...string) error {
 	args := []string{"exec"}
 	switch {
 	case o.Interactive && o.TTY:
@@ -193,20 +232,20 @@ func (c Client) Exec(stdio Stdio, name string, o ExecOptions, cmd ...string) err
 		args = append(args, "-t")
 	}
 	args = append(args, name)
-	return c.Runner.Run(stdio, append(args, cmd...)...)
+	return c.Runner.Run(ctx, stdio, append(args, cmd...)...)
 }
 
 // ExecQuiet runs cmd inside the container with all output discarded and
 // reports whether it exited zero.
-func (c Client) ExecQuiet(name string, cmd ...string) bool {
-	return c.Exec(Stdio{}, name, ExecOptions{}, cmd...) == nil
+func (c Client) ExecQuiet(ctx context.Context, name string, cmd ...string) bool {
+	return c.Exec(ctx, Stdio{}, name, ExecOptions{}, cmd...) == nil
 }
 
-func (c Client) CreateInternalNetwork(stderr io.Writer, name string) error {
-	return c.Runner.Run(Stdio{Err: stderr}, "network", "create", "--internal", name)
+func (c Client) CreateInternalNetwork(ctx context.Context, stderr io.Writer, name string) error {
+	return c.Runner.Run(ctx, Stdio{Err: stderr}, "network", "create", "--internal", name)
 }
 
 // RemoveNetwork fails if a container is still attached to the network.
-func (c Client) RemoveNetwork(name string) error {
-	return c.Runner.Run(Stdio{}, "network", "rm", name)
+func (c Client) RemoveNetwork(ctx context.Context, name string) error {
+	return c.Runner.Run(ctx, Stdio{}, "network", "rm", name)
 }

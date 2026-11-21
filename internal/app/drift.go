@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -15,7 +16,9 @@ import (
 // pipod would create today. Mounts are fixed at creation, so a container made
 // by an older pipod, or before a config override was added or removed, keeps
 // its old layout until recreated. If they differ, the user decides whether to
-// recreate now.
+// recreate now. Recreating discards what was installed in the container, so
+// it takes someone at a terminal to say so: input from anywhere else is the
+// session's, and is neither read nor taken for consent.
 func (a *App) confirmRecreateIfDrifted(ctx context.Context, l layout.Layout, ctr docker.Container) (bool, error) {
 	missing, extra := mountDrift(l.Binds(isDir(l.OverrideDir)), ctr.Mounts, l.Manages)
 	if len(missing) == 0 && len(extra) == 0 {
@@ -30,12 +33,23 @@ func (a *App) confirmRecreateIfDrifted(ctx context.Context, l layout.Layout, ctr
 		a.say("  extra mount: %s", m)
 	}
 	a.say("Recreating applies the new config but discards anything installed inside the container (apt/npm packages, etc.).")
+	if !a.StdinIsTerminal {
+		a.warn("warning: not asking whether to recreate %s, because stdin is not a terminal.", name)
+		a.say("Keeping %s; the new config will not take effect this run (use pipod -r to force).", name)
+		return false, nil
+	}
 	fmt.Fprintf(a.Stderr, "Recreate %s? (Y/n) ", name)
 	answer, err := readLine(ctx, a.Stdin)
-	if err != nil {
+	closed := errors.Is(err, io.EOF)
+	if err != nil && !closed {
 		return false, err
 	}
-	if strings.HasPrefix(answer, "n") || strings.HasPrefix(answer, "N") {
+	if closed {
+		// Nothing was typed, so the prompt's line is still open.
+		fmt.Fprintln(a.Stderr)
+	}
+	answer = strings.TrimSpace(answer)
+	if closed || strings.HasPrefix(answer, "n") || strings.HasPrefix(answer, "N") {
 		a.say("Keeping %s; the new config will not take effect this run (use pipod -r to force).", name)
 		return false, nil
 	}
@@ -76,12 +90,16 @@ func mountDrift(expected, actual []docker.Bind, managed func(dest string) bool) 
 	return missing, extra
 }
 
-// readLine reads one line, returning "" at end of input. It reads a byte at a
-// time so nothing past the newline is consumed: the rest of stdin belongs to
-// the session that runs next. The read is abandoned if ctx ends, so Ctrl-C
-// works at the prompt.
+// readLine reads one line, or fails with io.EOF if the input ends before
+// there is anything to read. It reads a byte at a time so nothing past the
+// newline is consumed: the rest of stdin belongs to the session that runs
+// next. The read is abandoned if ctx ends, so Ctrl-C works at the prompt.
 func readLine(ctx context.Context, r io.Reader) (string, error) {
-	done := make(chan string, 1)
+	type result struct {
+		line string
+		err  error
+	}
+	done := make(chan result, 1)
 	go func() {
 		var line []byte
 		buf := make([]byte, 1)
@@ -94,14 +112,18 @@ func readLine(ctx context.Context, r io.Reader) (string, error) {
 				line = append(line, buf[0])
 			}
 			if err != nil {
+				if len(line) == 0 {
+					done <- result{err: io.EOF}
+					return
+				}
 				break
 			}
 		}
-		done <- string(line)
+		done <- result{line: string(line)}
 	}()
 	select {
-	case line := <-done:
-		return line, nil
+	case res := <-done:
+		return res.line, res.err
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}

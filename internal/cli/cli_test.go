@@ -30,6 +30,7 @@ func TestParse(t *testing.T) {
 		{"--no-tty", []string{"--no-tty"}, cli.Options{Agent: "pi", NoTTY: true}},
 		{"-h", []string{"-h"}, cli.Options{Agent: "pi", Help: true}},
 		{"--help", []string{"--help"}, cli.Options{Agent: "pi", Help: true}},
+		{"--version", []string{"claude", "--version", "--bogus"}, cli.Options{Agent: "claude", Version: true}},
 		{
 			"-- ends option parsing",
 			[]string{"--", "--print", "summary"},

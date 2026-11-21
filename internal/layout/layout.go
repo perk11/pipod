@@ -15,6 +15,9 @@ import (
 // every session.
 const Workdir = "/workspace"
 
+// HostAlias is the name the host is reachable under from inside a container.
+const HostAlias = "host.docker.internal"
+
 // StateDir is the root of all pipod state on the host.
 func StateDir(home string) string {
 	return filepath.Join(home, ".pipod")

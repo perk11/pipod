@@ -5,10 +5,12 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/perk11/pipod/internal/agent"
@@ -58,7 +60,7 @@ func newLayout(t *testing.T, home, key string) layout.Layout {
 func host(out io.Writer) Host {
 	return Host{
 		Out: out, UID: os.Getuid(), GID: os.Getgid(),
-		Run: func(string, ...string) error { return errors.New("unexpected host command") },
+		Run: func(io.Writer, string, ...string) error { return errors.New("unexpected host command") },
 	}
 }
 
@@ -87,6 +89,33 @@ func TestPrepareCreatesDirsAndFiles(t *testing.T) {
 	}
 	if got := read(t, l.AgentDir+"/history.jsonl"); got != "kept" {
 		t.Errorf("history.jsonl = %q, want it untouched", got)
+	}
+}
+
+func TestPrepareReplacesADirectoryDockerLeftWhereAFileBelongs(t *testing.T) {
+	l := newLayout(t, t.TempDir(), "claude")
+	history := l.AgentDir + "/history.jsonl"
+	if err := os.MkdirAll(history, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := Prepare(l, host(io.Discard)); err != nil {
+		t.Fatal(err)
+	}
+	if !isRegular(history) {
+		t.Error("the empty directory was not replaced by a file")
+	}
+
+	// A directory with something in it isn't pipod's to delete.
+	if err := os.Remove(history); err != nil {
+		t.Fatal(err)
+	}
+	write(t, history+"/keep", "x", 0o644)
+	err := Prepare(l, host(io.Discard))
+	if err == nil || !strings.Contains(err.Error(), "a file belongs where this directory is") || !strings.Contains(err.Error(), history) {
+		t.Errorf("error = %v", err)
+	}
+	if read(t, history+"/keep") != "x" {
+		t.Error("the directory's contents were removed")
 	}
 }
 
@@ -212,7 +241,7 @@ func TestMigrateLegacy(t *testing.T) {
 		home := t.TempDir()
 		write(t, home+"/.pi/pipod/agent/auth.json", "x", 0o600)
 		var out bytes.Buffer
-		if err := MigrateLegacy(home, &out); err != nil {
+		if err := MigrateLegacy(home, host(&out)); err != nil {
 			t.Fatal(err)
 		}
 		if got := read(t, home+"/.pipod/agent/auth.json"); got != "x" {
@@ -229,16 +258,72 @@ func TestMigrateLegacy(t *testing.T) {
 		home := t.TempDir()
 		write(t, home+"/.pi/pipod/old", "old", 0o644)
 		write(t, home+"/.pipod/new", "new", 0o644)
-		if err := MigrateLegacy(home, io.Discard); err != nil {
+		if err := MigrateLegacy(home, host(io.Discard)); err != nil {
 			t.Fatal(err)
 		}
 		if !exists(home+"/.pi/pipod/old") || !exists(home+"/.pipod/new") || exists(home+"/.pipod/old") {
 			t.Error("state was moved over an existing state dir")
 		}
 	})
+	t.Run("across filesystems", func(t *testing.T) {
+		if _, err := exec.LookPath("cp"); err != nil {
+			t.Skip("cp is needed")
+		}
+		rename = func(from, to string) error {
+			return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EXDEV}
+		}
+		defer func() { rename = os.Rename }()
+
+		home := t.TempDir()
+		write(t, home+"/.pi/pipod/agent/auth.json", "secret", 0o600)
+		write(t, home+"/.pi/pipod/workspaces/_w/pi/sessions/1.jsonl", "history", 0o644)
+		// What a copy that was cut short last time left behind.
+		write(t, home+"/.pipod.migrating/agent/stale", "partial", 0o644)
+
+		h := host(io.Discard)
+		h.Run = func(stderr io.Writer, name string, args ...string) error {
+			cmd := exec.Command(name, args...)
+			cmd.Stderr = stderr
+			return cmd.Run()
+		}
+		if err := MigrateLegacy(home, h); err != nil {
+			t.Fatal(err)
+		}
+		if got := read(t, home+"/.pipod/agent/auth.json"); got != "secret" {
+			t.Errorf("auth.json = %q", got)
+		}
+		if got := mode(t, home+"/.pipod/agent/auth.json"); got != 0o600 {
+			t.Errorf("auth.json mode = %o, want the original's 600", got)
+		}
+		if got := read(t, home+"/.pipod/workspaces/_w/pi/sessions/1.jsonl"); got != "history" {
+			t.Errorf("session = %q", got)
+		}
+		if exists(home+"/.pi/pipod") || exists(home+"/.pipod.migrating") || exists(home+"/.pipod/agent/stale") {
+			t.Error("the old state, the staging copy, or a leftover of an earlier attempt is still there")
+		}
+	})
+	t.Run("a failed copy leaves the old state in charge", func(t *testing.T) {
+		rename = func(from, to string) error {
+			return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EXDEV}
+		}
+		defer func() { rename = os.Rename }()
+
+		home := t.TempDir()
+		write(t, home+"/.pi/pipod/agent/auth.json", "secret", 0o600)
+		h := host(io.Discard)
+		h.Run = func(io.Writer, string, ...string) error { return errors.New("exit status 1") }
+		err := MigrateLegacy(home, h)
+		if err == nil || !strings.Contains(err.Error(), "copying "+home+"/.pi/pipod") {
+			t.Errorf("error = %v", err)
+		}
+		// So the next run tries again rather than starting from empty state.
+		if exists(home+"/.pipod") || read(t, home+"/.pi/pipod/agent/auth.json") != "secret" {
+			t.Error("the state dir exists, or the old state is gone")
+		}
+	})
 	t.Run("nothing to migrate", func(t *testing.T) {
 		home := t.TempDir()
-		if err := MigrateLegacy(home, io.Discard); err != nil {
+		if err := MigrateLegacy(home, host(io.Discard)); err != nil {
 			t.Fatal(err)
 		}
 		if exists(home + "/.pipod") {
@@ -268,8 +353,13 @@ func TestForeignEntriesAreTopmostOnly(t *testing.T) {
 func TestRecoverOwnershipWithSudo(t *testing.T) {
 	root := t.TempDir()
 	var cmds []string
-	h := Host{UID: nobodyElse, GID: 7, Run: func(name string, args ...string) error {
+	var errOut bytes.Buffer
+	h := Host{Out: &errOut, UID: nobodyElse, GID: 7, Run: func(stderr io.Writer, name string, args ...string) error {
 		cmds = append(cmds, name+" "+strings.Join(args, " "))
+		// The probe's complaint is not for the user: pipod has its own to make.
+		if probe := slices.Contains(args, "-n"); probe != (stderr == nil) {
+			t.Errorf("%s %v: stderr = %v", name, args, stderr)
+		}
 		return nil
 	}}
 	if err := recoverOwnership(root, h); err != nil {
@@ -283,7 +373,7 @@ func TestRecoverOwnershipWithSudo(t *testing.T) {
 
 func TestRecoverOwnershipWithoutSudo(t *testing.T) {
 	root := t.TempDir()
-	h := Host{UID: nobodyElse, GID: 7, Run: func(string, ...string) error { return errors.New("sudo: a password is required") }}
+	h := Host{UID: nobodyElse, GID: 7, Run: func(io.Writer, string, ...string) error { return errors.New("sudo: a password is required") }}
 	err := recoverOwnership(root, h)
 	want := "'" + root + "' has root-owned entries; run: sudo chown -R -2:7 \"" + root + "\""
 	if err == nil || err.Error() != want {
@@ -304,7 +394,7 @@ func TestPrepareRecoversOwnershipBeforeCreatingAnything(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h := Host{Out: io.Discard, UID: nobodyElse, GID: 7, Run: func(string, ...string) error { return errors.New("no sudo") }}
+	h := Host{Out: io.Discard, UID: nobodyElse, GID: 7, Run: func(io.Writer, string, ...string) error { return errors.New("no sudo") }}
 	if err := Prepare(l, h); err == nil || !strings.Contains(err.Error(), "has root-owned entries") {
 		t.Fatalf("error = %v", err)
 	}
@@ -313,7 +403,7 @@ func TestPrepareRecoversOwnershipBeforeCreatingAnything(t *testing.T) {
 	}
 
 	var chowned bool
-	h.Run = func(name string, args ...string) error {
+	h.Run = func(_ io.Writer, name string, args ...string) error {
 		if slices.Contains(args, "chown") {
 			chowned = true
 			if exists(l.SharedConfigDir) {

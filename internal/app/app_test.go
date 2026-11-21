@@ -5,11 +5,11 @@ import (
 	"context"
 	"io"
 	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -29,11 +29,14 @@ type env struct {
 	ws     string
 	slug   string
 	sleeps int
+	// hangupIgnoredAt is how many docker calls had been made when pipod
+	// started ignoring SIGHUP, or -1 if it never did.
+	hangupIgnoredAt int
 }
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	e := &env{t: t, home: t.TempDir(), ws: t.TempDir()}
+	e := &env{t: t, home: t.TempDir(), ws: t.TempDir(), hangupIgnoredAt: -1}
 	e.slug = strings.NewReplacer("/", "_", ".", "_").Replace(e.ws)
 	// Busy by default, so reusing a running container doesn't wait for a stop
 	// and the session doesn't end in an auto-stop.
@@ -50,10 +53,16 @@ func newEnv(t *testing.T) *env {
 		GID:             os.Getgid(),
 		EtcDir:          t.TempDir(),
 		GitIdentity:     func(string) []hostenv.GitSetting { return nil },
-		RunHost:         func(string, ...string) error { t.Error("unexpected host command"); return nil },
+		Version:         "v1.2.3-test",
+		RunHost:         func(io.Writer, string, ...string) error { t.Error("unexpected host command"); return nil },
 		Sleep: func(ctx context.Context, _ time.Duration) error {
 			e.sleeps++
 			return ctx.Err()
+		},
+		IgnoreHangup: func() {
+			if e.hangupIgnoredAt < 0 {
+				e.hangupIgnoredAt = e.count("")
+			}
 		},
 	}
 	return e
@@ -95,6 +104,14 @@ func (e *env) wantOut(substr string) {
 	}
 }
 
+// wantNoComplaint checks that pipod reported no warning or error of its own.
+func (e *env) wantNoComplaint() {
+	e.t.Helper()
+	if strings.Contains(e.errOut.String(), "pipod:") {
+		e.t.Errorf("stderr = %q\nwant no pipod warning or error", e.errOut.String())
+	}
+}
+
 func (e *env) wantErr(substr string) {
 	e.t.Helper()
 	if !strings.Contains(e.errOut.String(), substr) {
@@ -120,6 +137,15 @@ func TestHelp(t *testing.T) {
 		if e.count("") != 0 {
 			t.Errorf("help called docker: %v", e.docker.Calls(""))
 		}
+	}
+}
+
+func TestVersion(t *testing.T) {
+	e := newEnv(t)
+	e.app.DockerAvailable = func() bool { return false }
+	wantCode(t, e.run("--version"), 0)
+	if got := e.out.String(); got != "pipod v1.2.3-test\n" || e.count("") != 0 {
+		t.Errorf("stdout = %q, docker calls = %v", got, e.docker.Calls(""))
 	}
 }
 
@@ -161,15 +187,14 @@ func TestStop(t *testing.T) {
 		status string
 		code   int
 		kills  int
-		stdout string
-		stderr string
+		msg    string
 	}{
-		{"", 1, 0, "", "does not exist"},
-		{docker.StatusRunning, 0, 1, "Stopping pipod-", ""},
-		{docker.StatusPaused, 0, 1, "Stopping pipod-", ""},
-		{docker.StatusCreated, 0, 1, "Stopping pipod-", ""},
-		{docker.StatusExited, 0, 0, "is not running", ""},
-		{docker.StatusDead, 0, 0, "is not running", ""},
+		{"", 1, 0, "does not exist"},
+		{docker.StatusRunning, 0, 1, "Stopping pipod-"},
+		{docker.StatusPaused, 0, 1, "Stopping pipod-"},
+		{docker.StatusCreated, 0, 1, "Stopping pipod-"},
+		{docker.StatusExited, 0, 0, "is not running"},
+		{docker.StatusDead, 0, 0, "is not running"},
 	}
 	for _, c := range cases {
 		t.Run("status="+c.status, func(t *testing.T) {
@@ -181,8 +206,7 @@ func TestStop(t *testing.T) {
 			if e.count("kill") != c.kills {
 				t.Errorf("kills = %d, want %d", e.count("kill"), c.kills)
 			}
-			e.wantOut(c.stdout)
-			e.wantErr(c.stderr)
+			e.wantErr(c.msg)
 			for _, sub := range []string{"build", "run", "network", "exec", "start"} {
 				if e.count(sub) != 0 {
 					t.Errorf("stop called docker %s", sub)
@@ -192,6 +216,31 @@ func TestStop(t *testing.T) {
 				t.Error("stop created host state")
 			}
 		})
+	}
+}
+
+// dockerDown makes the fake fail like a docker CLI that can't reach its daemon.
+func (e *env) dockerDown(subs ...string) *env {
+	e.docker.Fail = map[string]int{}
+	for _, sub := range subs {
+		e.docker.Fail[sub] = 1
+	}
+	e.docker.FailStderr = "Cannot connect to the Docker daemon at unix:///var/run/docker.sock.\n"
+	return e
+}
+
+func TestDockerFailureIsNotMistakenForAMissingContainer(t *testing.T) {
+	for _, args := range [][]string{{"stop"}, {"update"}, nil} {
+		e := newEnv(t).container(docker.StatusRunning).dockerDown("inspect")
+		wantCode(t, e.run(args...), 1)
+		e.wantErr("pipod: inspecting container pipod-" + e.slug + ": Cannot connect to the Docker daemon")
+		if strings.Contains(e.errOut.String(), "does not exist") {
+			t.Errorf("%v: stderr = %q", args, e.errOut.String())
+		}
+		// In particular, no new container is built over the one that is there.
+		if e.count("") != 1 {
+			t.Errorf("%v: carried on after a failed inspect: %v", args, e.docker.Calls(""))
+		}
 	}
 }
 
@@ -242,7 +291,7 @@ func TestUpdateRunsTheAgentsSelfUpdate(t *testing.T) {
 		if got := e.docker.ExecCalls(); !reflect.DeepEqual(got, want) {
 			t.Errorf("%v: exec calls = %+v, want %+v", c.args, got, want)
 		}
-		e.wantOut("Updating " + c.label + " inside " + name)
+		e.wantErr("Updating " + c.label + " inside " + name)
 		for _, sub := range []string{"build", "run", "network", "start", "unpause", "kill", "rm"} {
 			if e.count(sub) != 0 {
 				t.Errorf("%v: update called docker %s", c.args, sub)
@@ -268,7 +317,49 @@ func TestUpdateBringsTheContainerUpFirst(t *testing.T) {
 		if e.count(c.sub) != 1 || e.count("exec") != 1 {
 			t.Errorf("%s: %s calls = %d, exec calls = %d", c.status, c.sub, e.count(c.sub), e.count("exec"))
 		}
-		e.wantOut(c.msg)
+		e.wantErr(c.msg)
+	}
+}
+
+func TestUpdatePreparesHostStateBeforeStartingTheContainer(t *testing.T) {
+	e := newEnv(t).container(docker.StatusExited)
+	history := e.home + "/.pipod/workspaces/" + e.slug + "/claude/history.jsonl"
+	// What docker leaves behind when it starts a container whose state tree
+	// was deleted: a directory where the file mount's source should be.
+	if err := os.MkdirAll(history, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var atStart os.FileInfo
+	e.docker.Before = func(_ *dockertest.Fake, args []string) {
+		if args[0] == "start" {
+			atStart, _ = os.Stat(history)
+		}
+	}
+	wantCode(t, e.run("claude", "update"), 0)
+	if atStart == nil || !atStart.Mode().IsRegular() {
+		t.Errorf("history.jsonl at docker start = %v, want a regular file", atStart)
+	}
+}
+
+func TestUpdateStopsAContainerNothingElseIsUsing(t *testing.T) {
+	cases := []struct {
+		status    string
+		processes int
+		stops     bool
+	}{
+		{docker.StatusExited, 2, true},
+		{docker.StatusPaused, 2, true},
+		// Another pipod has a session in it.
+		{docker.StatusRunning, 3, false},
+	}
+	for _, c := range cases {
+		e := newEnv(t).container(c.status)
+		e.docker.Processes = c.processes
+		e.docker.Exec = func([]string, docker.Stdio) int { return 3 }
+		wantCode(t, e.run("update"), 3)
+		if stopped := e.count("kill") == 1; stopped != c.stops {
+			t.Errorf("%s with %d processes: stopped = %v, want %v", c.status, c.processes, stopped, c.stops)
+		}
 	}
 }
 
@@ -295,9 +386,8 @@ func TestUpdatePropagatesTheUpdatersExitCode(t *testing.T) {
 	e := newEnv(t).container(docker.StatusRunning)
 	e.docker.Exec = func([]string, docker.Stdio) int { return 7 }
 	wantCode(t, e.run("update"), 7)
-	if e.errOut.Len() != 0 {
-		t.Errorf("the updater's own failure needs no pipod error, got %q", e.errOut.String())
-	}
+	// The updater's own failure needs no pipod error.
+	e.wantNoComplaint()
 }
 
 func TestUpdateFailsWhenTheContainerWontStart(t *testing.T) {
@@ -365,11 +455,11 @@ func TestSessionContainerNames(t *testing.T) {
 func TestSessionMessages(t *testing.T) {
 	e := newEnv(t).container(docker.StatusRunning)
 	e.run("claude")
-	e.wantOut("Starting a new Claude Code session inside pipod-claude-" + e.slug + " container")
+	e.wantErr("Starting a new Claude Code session inside pipod-claude-" + e.slug + " container")
 
 	e = newEnv(t).container(docker.StatusRunning)
 	e.run("bash")
-	e.wantOut("Opening bash shell inside pipod-" + e.slug + " container")
+	e.wantErr("Opening bash shell inside pipod-" + e.slug + " container")
 }
 
 func TestSessionIsAttachedToPipodsStdio(t *testing.T) {
@@ -385,8 +475,12 @@ func TestSessionIsAttachedToPipodsStdio(t *testing.T) {
 		return 0
 	}
 	wantCode(t, e.run("--no-tty"), 0)
-	e.wantOut("agent saw: piped input")
+	// Nothing of pipod's own is mixed into the agent's output.
+	if got := e.out.String(); got != "agent saw: piped input" {
+		t.Errorf("stdout = %q, want only the agent's output", got)
+	}
 	e.wantErr("agent stderr")
+	e.wantErr("Starting a new pi session")
 }
 
 func TestSessionPropagatesTheAgentsExitCodeAndStillAutoStops(t *testing.T) {
@@ -402,9 +496,8 @@ func TestSessionPropagatesTheAgentsExitCodeAndStillAutoStops(t *testing.T) {
 	if e.count("kill") != 1 {
 		t.Error("the idle container was left running after a failed session")
 	}
-	if strings.Contains(e.errOut.String(), "pipod:") {
-		t.Errorf("the agent's own failure needs no pipod error, got %q", e.errOut.String())
-	}
+	// The agent's own failure needs no pipod error.
+	e.wantNoComplaint()
 }
 
 // --- session: bringing an existing container up ---
@@ -426,7 +519,7 @@ func TestSessionRevivesAStoppedContainer(t *testing.T) {
 		if e.count(c.sub) != 1 || e.count("build")+e.count("run") != 0 || e.sleeps != 0 {
 			t.Errorf("%s: %s calls = %d, sleeps = %d, all calls = %v", c.status, c.sub, e.count(c.sub), e.sleeps, e.docker.Calls(""))
 		}
-		e.wantOut(c.msg)
+		e.wantErr(c.msg)
 		e.sessionExec()
 	}
 }
@@ -444,9 +537,9 @@ func TestSessionWaitsForAStopInProgress(t *testing.T) {
 		}
 	}
 	wantCode(t, e.run(), 0)
-	e.wantOut("Waiting for pipod-" + e.slug + " to finish stopping")
-	if strings.Count(e.out.String(), "Waiting for") != 1 {
-		t.Errorf("the wait was announced more than once: %q", e.out.String())
+	e.wantErr("Waiting for pipod-" + e.slug + " to finish stopping")
+	if strings.Count(e.errOut.String(), "Waiting for") != 1 {
+		t.Errorf("the wait was announced more than once: %q", e.errOut.String())
 	}
 	if e.sleeps != 2 || e.count("start") != 1 {
 		t.Errorf("sleeps = %d, start calls = %d", e.sleeps, e.count("start"))
@@ -481,7 +574,7 @@ func TestSessionWaitsOutATransitionalState(t *testing.T) {
 		}
 	}
 	wantCode(t, e.run(), 0)
-	e.wantOut("to reach a stable state")
+	e.wantErr("to reach a stable state")
 	if e.sleeps != 3 {
 		t.Errorf("sleeps = %d, want 3", e.sleeps)
 	}
@@ -513,9 +606,10 @@ func TestInterruptWhileWaitingExits130(t *testing.T) {
 		return ctx.Err()
 	}
 	wantCode(t, e.app.Run(ctx, nil), 130)
-	if e.count("exec") != 0 || e.errOut.Len() != 0 {
-		t.Errorf("exec calls = %d, stderr = %q", e.count("exec"), e.errOut.String())
+	if e.count("exec") != 0 {
+		t.Errorf("exec calls = %d", e.count("exec"))
 	}
+	e.wantNoComplaint()
 }
 
 // --- session: auto-stop ---
@@ -543,10 +637,146 @@ func TestAutoStop(t *testing.T) {
 			if stopped != c.stops {
 				t.Errorf("stopped = %v, want %v", stopped, c.stops)
 			}
-			if strings.Contains(e.out.String(), "Stopping pipod-") != c.stops {
-				t.Errorf("stdout = %q", e.out.String())
+			if strings.Contains(e.errOut.String(), "Stopping pipod-") != c.stops {
+				t.Errorf("stdout = %q", e.errOut.String())
 			}
 		})
+	}
+}
+
+func TestAutoStopLeavesTheContainerRunningWhenItCantTell(t *testing.T) {
+	e := newEnv(t).container(docker.StatusExited).dockerDown("top")
+	wantCode(t, e.run(), 0)
+	if e.count("kill") != 0 {
+		t.Error("the container was killed without knowing that nothing else was using it")
+	}
+	e.wantErr("pipod: warning: couldn't tell whether pipod-" + e.slug + " is idle, so it is left running: ")
+	e.wantErr("Cannot connect to the Docker daemon")
+}
+
+func TestAutoStopIgnoresAContainerThatHasAlreadyStopped(t *testing.T) {
+	e := newEnv(t).container(docker.StatusRunning)
+	e.docker.Exec = func(cmd []string, _ docker.Stdio) int {
+		if cmd[0] == "pi" {
+			// `pipod stop` from another terminal is what ended the session.
+			e.docker.Container.Status = docker.StatusExited
+			return 137
+		}
+		return 0
+	}
+	wantCode(t, e.run(), 137)
+	if e.count("kill") != 0 || strings.Contains(e.errOut.String(), "Stopping") {
+		t.Errorf("kills = %d, stderr = %q", e.count("kill"), e.errOut.String())
+	}
+	e.wantNoComplaint()
+}
+
+func TestSessionKeepsPollingWhileItCantListProcesses(t *testing.T) {
+	// The stop may have landed between the inspect and the listing.
+	e := newEnv(t).container(docker.StatusRunning).dockerDown("top")
+	wantCode(t, e.run(), 0)
+	if e.sleeps != stopGracePolls {
+		t.Errorf("sleeps = %d, want %d", e.sleeps, stopGracePolls)
+	}
+	e.sessionExec()
+}
+
+// --- session: signals ---
+
+// interruptAt returns a context that ends, as on a signal, during the first
+// docker invocation that hit matches.
+func (e *env) interruptAt(cause error, hit func(args []string) bool) context.Context {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	e.docker.Before = func(_ *dockertest.Fake, args []string) {
+		if hit(args) {
+			cancel(cause)
+		}
+	}
+	return ctx
+}
+
+func TestInterruptDuringStartupNeverStartsASession(t *testing.T) {
+	dockerSub := func(sub string) func([]string) bool {
+		return func(args []string) bool { return args[0] == sub }
+	}
+	inContainer := func(cmd string) func([]string) bool {
+		return func(args []string) bool { return args[0] == "exec" && slices.Contains(args, cmd) }
+	}
+	cases := []struct {
+		name   string
+		status string
+		args   []string
+		at     func([]string) bool
+		// stops is set where the container was up by then, and so is stopped again.
+		stops bool
+	}{
+		{"image build", "", nil, dockerSub("build"), false},
+		{"container creation", "", nil, dockerSub("run"), false},
+		{"container start", docker.StatusExited, nil, dockerSub("start"), false},
+		{"network probe", docker.StatusExited, []string{"-nn"}, inContainer("node"), true},
+		{"git identity", docker.StatusExited, nil, inContainer("git"), true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t).withIdentity(ada...)
+			if c.status != "" {
+				e.container(c.status)
+			}
+			e.docker.Processes = 2
+			e.docker.Exec = gitconfigExists(false)
+			ctx := e.interruptAt(context.Canceled, c.at)
+			wantCode(t, e.app.Run(ctx, c.args), 130)
+			for _, call := range e.docker.ExecCalls() {
+				if len(call.Flags) > 0 {
+					t.Errorf("a session was started after the interrupt: %+v", call)
+				}
+			}
+			// The step the signal landed in failed, but not for a reason worth reporting.
+			e.wantNoComplaint()
+			if strings.Contains(e.errOut.String(), "Starting a new") {
+				t.Errorf("stderr = %q", e.errOut.String())
+			}
+			if stopped := e.count("kill") == 1; stopped != c.stops {
+				t.Errorf("stopped = %v, want %v; calls = %v", stopped, c.stops, e.docker.Calls(""))
+			}
+		})
+	}
+}
+
+func TestSignalDuringTheSessionStillAutoStops(t *testing.T) {
+	e := newEnv(t).container(docker.StatusExited)
+	e.docker.Processes = 2
+	ctx, cancel := context.WithCancelCause(context.Background())
+	e.docker.Exec = func(cmd []string, _ docker.Stdio) int {
+		if cmd[0] == "pi" {
+			// The terminal was closed: docker dies of the hangup as pipod is told of it.
+			cancel(Interrupted{Signal: syscall.SIGHUP})
+			return 129
+		}
+		return 0
+	}
+	wantCode(t, e.app.Run(ctx, nil), 129)
+	if e.count("kill") != 1 {
+		t.Errorf("the idle container was left running; calls = %v", e.docker.Calls(""))
+	}
+	// More hangups follow the first. The docker commands of the cleanup only
+	// survive them if they were started with SIGHUP already ignored.
+	calls := e.docker.Calls("")
+	if at := e.hangupIgnoredAt; at < 1 || calls[at-1][0] != "exec" || calls[at][0] != "inspect" {
+		t.Errorf("SIGHUP was ignored from call %d of %v, want from right after the session", at, calls)
+	}
+}
+
+func TestInterruptExitStatusNamesTheSignal(t *testing.T) {
+	for sig, want := range map[syscall.Signal]int{syscall.SIGINT: 130, syscall.SIGHUP: 129, syscall.SIGTERM: 143} {
+		e := newEnv(t).container(docker.StatusRunning)
+		ctx, cancel := context.WithCancelCause(context.Background())
+		cancel(Interrupted{Signal: sig})
+		wantCode(t, e.app.Run(ctx, nil), want)
+		if e.count("") != 0 {
+			t.Errorf("%v: docker was run after the signal: %v", sig, e.docker.Calls(""))
+		}
+		e.wantNoComplaint()
 	}
 }
 
@@ -565,14 +795,6 @@ func argsAfter(args []string, flag string) []string {
 func TestCreate(t *testing.T) {
 	e := newEnv(t)
 	e.app.TZ = "Europe/Berlin"
-	var dockerfileAtBuild []byte
-	var contextDir string
-	e.docker.Before = func(_ *dockertest.Fake, args []string) {
-		if args[0] == "build" {
-			contextDir = args[len(args)-1]
-			dockerfileAtBuild, _ = os.ReadFile(filepath.Join(contextDir, "Dockerfile"))
-		}
-	}
 	wantCode(t, e.run("claude"), 0)
 
 	name := "pipod-claude-" + e.slug
@@ -581,16 +803,13 @@ func TestCreate(t *testing.T) {
 		"build",
 		"--build-arg", "HOST_UID=" + strconv.Itoa(os.Getuid()),
 		"--build-arg", "HOST_GID=" + strconv.Itoa(os.Getgid()),
-		"-t", "pipod-claude", contextDir,
+		"-t", "pipod-claude", "-",
 	}
 	if len(build) != 1 || !reflect.DeepEqual(build[0], wantBuild) {
 		t.Errorf("build = %v\nwant    %v", build, wantBuild)
 	}
-	if !bytes.Contains(dockerfileAtBuild, []byte("@anthropic-ai/claude-code")) {
-		t.Errorf("the build context didn't hold claude's Dockerfile: %q", dockerfileAtBuild)
-	}
-	if _, err := os.Stat(contextDir); err == nil {
-		t.Errorf("build context %s was left behind", contextDir)
+	if !bytes.Contains(e.docker.Dockerfile, []byte("@anthropic-ai/claude-code")) {
+		t.Errorf("docker build wasn't fed claude's Dockerfile on stdin: %q", e.docker.Dockerfile)
 	}
 
 	ws := e.home + "/.pipod/workspaces/" + e.slug + "/claude"
@@ -618,8 +837,8 @@ func TestCreate(t *testing.T) {
 			t.Errorf("bind source %s doesn't exist: %v", src, err)
 		}
 	}
-	e.wantOut("Building a new container " + name)
-	e.wantOut("Starting container " + name)
+	e.wantErr("Building a new container " + name)
+	e.wantErr("Starting container " + name)
 	if got := e.sessionExec(); !reflect.DeepEqual(got.Cmd, []string{"claude"}) {
 		t.Errorf("session = %+v", got)
 	}
@@ -748,7 +967,10 @@ func TestBootstrapHappensBeforeTheContainerStarts(t *testing.T) {
 
 // --- session: mount drift ---
 
+// driftedContainer leaves the user at a terminal with a container whose
+// mounts are out of date.
 func (e *env) driftedContainer() *env {
+	e.app.StdinIsTerminal = true
 	e.docker.Container = &docker.Container{Status: docker.StatusRunning, Init: true, Mounts: []docker.Bind{
 		{Source: e.ws, Dest: "/workspace"},
 		{Source: e.home + "/.pi/pipod", Dest: "/home/ubuntu/.pi"},
@@ -758,19 +980,19 @@ func (e *env) driftedContainer() *env {
 }
 
 func TestDriftPromptDefaultsToRecreate(t *testing.T) {
-	for _, answer := range []string{"\n", "y\n", "", "Yes\n"} {
+	for _, answer := range []string{"\n", "y\n", "y", "Yes\n", "  y \n"} {
 		e := newEnv(t).driftedContainer()
 		e.app.Stdin = strings.NewReader(answer)
 		wantCode(t, e.run(), 0)
 		name := "pipod-" + e.slug
-		e.wantOut("Configuration for " + name + " is out of date:")
-		e.wantOut("missing mount: " + e.home + "/.pipod -> /home/ubuntu/.pi\n")
-		e.wantOut("missing mount: " + e.home + "/.pipod/workspaces/" + e.slug + "/pi/sessions -> /home/ubuntu/.pi/agent/sessions\n")
-		e.wantOut("  extra mount: " + e.home + "/.pi/pipod -> /home/ubuntu/.pi\n")
-		e.wantOut("Recreating " + name)
+		e.wantErr("Configuration for " + name + " is out of date:")
+		e.wantErr("missing mount: " + e.home + "/.pipod -> /home/ubuntu/.pi\n")
+		e.wantErr("missing mount: " + e.home + "/.pipod/workspaces/" + e.slug + "/pi/sessions -> /home/ubuntu/.pi/agent/sessions\n")
+		e.wantErr("  extra mount: " + e.home + "/.pi/pipod -> /home/ubuntu/.pi\n")
+		e.wantErr("Recreating " + name)
 		e.wantErr("Recreate " + name + "? (Y/n) ")
-		if strings.Contains(e.out.String(), "/unrelated") {
-			t.Errorf("a mount pipod doesn't manage was reported: %q", e.out.String())
+		if strings.Contains(e.errOut.String(), "/unrelated") {
+			t.Errorf("a mount pipod doesn't manage was reported: %q", e.errOut.String())
 		}
 		if e.count("rm") != 1 || e.count("build") != 1 || e.count("run") != 1 {
 			t.Errorf("answer %q: calls = %v", answer, e.docker.Calls(""))
@@ -779,11 +1001,12 @@ func TestDriftPromptDefaultsToRecreate(t *testing.T) {
 }
 
 func TestDriftPromptDeclined(t *testing.T) {
-	for _, answer := range []string{"n\n", "N\n", "no\n"} {
+	// The last one is input that ended without an answer, e.g. /dev/null.
+	for _, answer := range []string{"n\n", "N\n", "no\n", " n\n", "\tNo\n", "n", ""} {
 		e := newEnv(t).driftedContainer()
 		e.app.Stdin = strings.NewReader(answer)
 		wantCode(t, e.run(), 0)
-		e.wantOut("Keeping pipod-" + e.slug)
+		e.wantErr("Keeping pipod-" + e.slug)
 		if e.count("rm")+e.count("build")+e.count("run") != 0 {
 			t.Errorf("answer %q: calls = %v", answer, e.docker.Calls(""))
 		}
@@ -808,21 +1031,48 @@ func TestDriftPromptLeavesTheRestOfStdinForTheSession(t *testing.T) {
 	}
 }
 
+func TestDriftWithoutATerminalKeepsTheContainerAndLeavesStdinAlone(t *testing.T) {
+	e := newEnv(t).driftedContainer()
+	e.app.StdinIsTerminal = false
+	e.app.Stdin = strings.NewReader("fix the bug\nsecond line\n")
+	var agentInput string
+	e.docker.Exec = func(cmd []string, stdio docker.Stdio) int {
+		if cmd[0] == "pi" {
+			in, _ := io.ReadAll(stdio.In)
+			agentInput = string(in)
+		}
+		return 0
+	}
+	wantCode(t, e.run("--no-tty"), 0)
+	if agentInput != "fix the bug\nsecond line\n" {
+		t.Errorf("agent stdin = %q, want all of pipod's", agentInput)
+	}
+	if e.count("rm")+e.count("build")+e.count("run") != 0 {
+		t.Errorf("calls = %v", e.docker.Calls(""))
+	}
+	e.wantErr("missing mount: ")
+	e.wantErr("pipod: warning: not asking whether to recreate pipod-" + e.slug + ", because stdin is not a terminal.")
+	e.wantErr("Keeping pipod-" + e.slug)
+	if strings.Contains(e.errOut.String(), "(Y/n)") {
+		t.Errorf("prompted without a terminal: %q", e.errOut.String())
+	}
+}
+
 func TestNoDriftNoPrompt(t *testing.T) {
 	t.Run("mounts match", func(t *testing.T) {
 		e := newEnv(t)
 		wantCode(t, e.run("codex"), 0)
-		e.out.Reset()
+		e.errOut.Reset()
 		wantCode(t, e.run("codex"), 0)
-		if strings.Contains(e.out.String(), "out of date") || e.count("build") != 1 {
-			t.Errorf("stdout = %q, builds = %d", e.out.String(), e.count("build"))
+		if strings.Contains(e.errOut.String(), "out of date") || e.count("build") != 1 {
+			t.Errorf("stdout = %q, builds = %d", e.errOut.String(), e.count("build"))
 		}
 	})
 	t.Run("container reports no managed mounts", func(t *testing.T) {
 		e := newEnv(t).container(docker.StatusRunning)
 		wantCode(t, e.run(), 0)
-		if strings.Contains(e.out.String(), "out of date") {
-			t.Errorf("stdout = %q", e.out.String())
+		if strings.Contains(e.errOut.String(), "out of date") {
+			t.Errorf("stdout = %q", e.errOut.String())
 		}
 	})
 	t.Run("adding a config override is drift", func(t *testing.T) {
@@ -832,10 +1082,10 @@ func TestNoDriftNoPrompt(t *testing.T) {
 		if err := os.MkdirAll(override, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		e.out.Reset()
+		e.errOut.Reset()
 		wantCode(t, e.run("claude"), 0)
-		e.wantOut("missing mount: " + override + " -> /home/ubuntu/.claude\n")
-		e.wantOut("  extra mount: " + e.home + "/.pipod/claude -> /home/ubuntu/.claude\n")
+		e.wantErr("missing mount: " + override + " -> /home/ubuntu/.claude\n")
+		e.wantErr("  extra mount: " + e.home + "/.pipod/claude -> /home/ubuntu/.claude\n")
 	})
 }
 
@@ -894,8 +1144,8 @@ func TestNoNetworkCreate(t *testing.T) {
 	if !slices.Contains(run, "pipod-"+e.slug+"-nonet") {
 		t.Errorf("run = %v", run)
 	}
-	e.wantOut("Creating no-Internet network pipod-no-net")
-	e.wantOut("Network: isolated (pipod-no-net) — host reachable, no Internet.")
+	e.wantErr("Creating no-Internet network pipod-no-net")
+	e.wantErr("Network: isolated (pipod-no-net) — host reachable, no Internet.")
 }
 
 func TestNoNetworkReusesAnInternalNetwork(t *testing.T) {
@@ -951,21 +1201,24 @@ func TestNoNetworkIsolationIsVerifiedOnReuseToo(t *testing.T) {
 	cases := []struct {
 		name           string
 		internet, host bool
-		stdout, stderr string
+		msg            string
+		warns          bool
 	}{
-		{"isolated", false, true, "Network: isolated", ""},
-		{"internet reachable", true, true, "", "can still reach the Internet"},
-		{"host unreachable", false, false, "", "can't reach the host (host.docker.internal)"},
+		{"isolated", false, true, "Network: isolated", false},
+		{"internet reachable", true, true, "can still reach the Internet", true},
+		{"host unreachable", false, false, "can't reach the host (host.docker.internal)", true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			e := newEnv(t).container(docker.StatusRunning)
 			e.docker.Exec = probes(c.internet, c.host)
 			wantCode(t, e.run("-nn"), 0)
-			e.wantOut(c.stdout)
-			e.wantErr(c.stderr)
-			if c.stderr != "" {
-				e.wantErr("docker network rm pipod-no-net && pipod -r -nn")
+			e.wantErr(c.msg)
+			if c.warns {
+				// The command to copy is on a line of its own, unprefixed.
+				e.wantErr("\n         docker network rm pipod-no-net && pipod -r -nn\n")
+			} else {
+				e.wantNoComplaint()
 			}
 			// A failed check warns; it doesn't keep the user out of the container.
 			e.sessionExec()

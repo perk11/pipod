@@ -32,6 +32,8 @@ type Options struct {
 	NoTTY     bool
 	// Help is set when -h/--help was reached; the other fields are then partial.
 	Help bool
+	// Version is set when --version was reached, likewise.
+	Version bool
 	// ExtraArgs is everything after `--`, forwarded verbatim to the agent or bash.
 	ExtraArgs []string
 }
@@ -45,7 +47,7 @@ func (e *UnknownOptionError) Error() string {
 }
 
 // Parse reads args (without the program name) left to right and stops at the
-// first --help or unknown argument.
+// first --help, --version, or unknown argument.
 func Parse(args []string) (Options, error) {
 	o := Options{Agent: agent.Default}
 	for i, arg := range args {
@@ -63,6 +65,9 @@ func Parse(args []string) (Options, error) {
 			o.NoTTY = true
 		case "-h", "--help":
 			o.Help = true
+			return o, nil
+		case "--version":
+			o.Version = true
 			return o, nil
 		case "bash":
 			o.Command = max(o.Command, Shell)
@@ -115,6 +120,7 @@ Options:
   --no-tty          Allocate stdin (-i) but no pseudo-tty; for piping input or running
                     the agent non-interactively, e.g. ` + "`pipod --no-tty -- --print \"...\"`" + `
   -h, --help        Show this help message and exit
+  --version         Show which build of pipod this is and exit
 
 Anything after ` + "`--`" + ` is forwarded to the agent (or to bash in shell mode) as its
 own arguments, e.g. ` + "`pipod -- --print \"summary\"`" + ` runs ` + "`pi --print \"summary\"`" + `.

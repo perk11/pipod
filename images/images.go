@@ -1,42 +1,24 @@
-// Package images embeds the Docker build context of every agent image, so the
-// pipod binary is self-contained and doesn't need its source checkout at runtime.
+// Package images embeds the Dockerfile of every agent image, so the pipod
+// binary is self-contained and doesn't need its source checkout at runtime.
 package images
 
 import (
 	"embed"
 	"fmt"
-	"io/fs"
-	"os"
 	"path"
 )
 
-//go:embed all:pi all:claude all:codex all:junie
-var contexts embed.FS
+// Only the Dockerfiles: they are built from stdin, without a build context, so
+// no other file under images/ could reach an image.
+//
+//go:embed */Dockerfile
+var dockerfiles embed.FS
 
-// Has reports whether a build context exists for the agent key.
-func Has(key string) bool {
-	_, err := fs.Stat(contexts, path.Join(key, "Dockerfile"))
-	return err == nil
-}
-
-// WriteContext materializes the agent's build context into a fresh temporary
-// directory. The caller removes it with cleanup once the build is done.
-func WriteContext(key string) (dir string, cleanup func(), err error) {
-	if !Has(key) {
-		return "", nil, fmt.Errorf("no image definition for agent %q", key)
-	}
-	sub, err := fs.Sub(contexts, key)
+// Dockerfile returns the image definition for the agent key.
+func Dockerfile(key string) ([]byte, error) {
+	data, err := dockerfiles.ReadFile(path.Join(key, "Dockerfile"))
 	if err != nil {
-		return "", nil, err
+		return nil, fmt.Errorf("no image definition for agent %q", key)
 	}
-	dir, err = os.MkdirTemp("", "pipod-build-"+key+"-")
-	if err != nil {
-		return "", nil, err
-	}
-	cleanup = func() { os.RemoveAll(dir) }
-	if err := os.CopyFS(dir, sub); err != nil {
-		cleanup()
-		return "", nil, err
-	}
-	return dir, cleanup, nil
+	return data, nil
 }

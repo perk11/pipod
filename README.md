@@ -90,6 +90,7 @@ else from your host git config is copied, so signing and credential helpers aren
 | `-nn`, `--no-network` | Block internet access; only allow reaching the host (host.docker.internal). Uses a separate container. |
 | `--no-tty`            | Allocate stdin (`-i`) but no pseudo-tty (`-t`); for piping input or running the agent non-interactively.|
 | `-h`, `--help`        | Show the help message                                                                                  |
+| `--version`           | Show which build of pipod this is (useful to tell whether `./pipod` is stale after a `git pull`)       |
 | `bash`                | Open an interactive shell inside the container                                                         |
 | `stop`                | Stop the current workspace/agent container without removing it (it is reused next time). Honors the agent and `-nn`/`-r` selection, e.g. `pipod claude -nn stop`. |
 | `update`              | Upgrade the agent inside the existing container via its own self-update (`pi update --self`, `claude update`, `codex update`, or `junie update`). pi/claude/codex are global npm installs under root-owned `/usr/local`, so they run as root (`sudo -H`); Junie updates its user-owned binary, so it needs no sudo. Doesn't rebuild the image or recreate the container, so packages installed inside are preserved, but updates won't carry over to other projects. Needs Internet, so it won't work with `--no-network`.|
@@ -116,6 +117,13 @@ pipod claude -- --permission-mode plan          # runs `claude --permission-mode
 # Non-interactive: pipe input without allocating a TTY
 pipod --no-tty -- --print "What files are here?" < /dev/null
 ```
+
+Only the agent writes to stdout; pipod's own messages (and the `docker build` log) go to stderr. So
+`pipod --no-tty -- --print "..." > answer.txt` captures just the agent's answer. pipod exits with the agent's exit
+code.
+
+If a container's mounts are out of date, pipod asks whether to recreate it — but only when it is run from a terminal.
+In a script or with piped input it keeps the container as it is and prints a warning; use `-r` to recreate it.
 
 ## Network Isolation (--no-network)
 
@@ -145,7 +153,8 @@ I chose Ubuntu over Alpine to make it easier to run many different projects with
 `images/pi/Dockerfile` installs the `@earendil-works/pi-coding-agent` npm package, `images/claude/Dockerfile` installs `@anthropic-ai/claude-code`,
 `images/codex/Dockerfile` installs `@openai/codex`, and `images/junie/Dockerfile` installs `@jetbrains/junie`. They are embedded
 into the `pipod` binary at build time, and pipod builds the right one based on whether you pass `claude`, `codex`, or `junie`
-(so after editing a Dockerfile, rebuild the binary with `make build`). The images also all include `curl` and `git` and some agent-specific CLI tools.
+(so after editing a Dockerfile, rebuild the binary with `make build`; `pipod --version` shows which commit a binary
+was built from). The Dockerfiles are built without a build context, so they can't `COPY` files from the repo. The images also all include `curl` and `git` and some agent-specific CLI tools.
 
 
 ## Running Claude Code/Codex/Junie
@@ -265,7 +274,8 @@ pipod codex --no-cache -r     # rebuild the Codex image/container
 pipod junie --no-cache -r     # rebuild the Junie image/container
 ```
 
-I've only tested this on Linux; it may or may not work on macOS.
+I've only tested this on Linux; it may or may not work on macOS. Windows is not supported (pipod doesn't build
+there); use WSL.
 
 ## Clean up
 

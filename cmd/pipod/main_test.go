@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -61,6 +62,18 @@ func (r result) callsTo(sub string) [][]string {
 // mockEnv holds DOCKER_MOCK_* settings.
 func runPipod(t *testing.T, mockEnv []string, args ...string) result {
 	t.Helper()
+	return startPipod(t, mockEnv, args...).wait(t)
+}
+
+// A pipod that is still running, for tests that signal it.
+type running struct {
+	cmd            *exec.Cmd
+	stdout, stderr bytes.Buffer
+	log            string
+}
+
+func startPipod(t *testing.T, mockEnv []string, args ...string) *running {
+	t.Helper()
 	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("bash is needed to run the docker mock")
@@ -96,27 +109,61 @@ func runPipod(t *testing.T, mockEnv []string, args ...string) result {
 		"PATH=" + bin + string(os.PathListSeparator) + filepath.Dir(bash) + string(os.PathListSeparator) + "/usr/bin" + string(os.PathListSeparator) + "/bin",
 		"DOCKER_MOCK_LOG=" + log,
 	}, mockEnv...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	res := result{log: log}
-	if err := cmd.Run(); err != nil {
+	// A process group of its own, like a job started from a shell, so a test
+	// can signal pipod together with its docker children as a terminal would.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	p := &running{cmd: cmd, log: log}
+	cmd.Stdout, cmd.Stderr = &p.stdout, &p.stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func (p *running) wait(t *testing.T) result {
+	t.Helper()
+	res := result{log: p.log}
+	stuck := time.AfterFunc(20*time.Second, func() { p.cmd.Process.Kill() })
+	defer stuck.Stop()
+	if err := p.cmd.Wait(); err != nil {
 		var exit *exec.ExitError
 		if !errors.As(err, &exit) {
 			t.Fatal(err)
 		}
 		res.code = exit.ExitCode()
 	}
-	res.stdout, res.stderr = stdout.String(), stderr.String()
-
-	res.calls = readCalls(log)
+	res.stdout, res.stderr = p.stdout.String(), p.stderr.String()
+	res.calls = readCalls(p.log)
 	return res
 }
 
-// The mock logs one line per call, arguments separated by NUL.
+// untilCall waits for docker to have been invoked with a matching call.
+func (p *running) untilCall(t *testing.T, match func(call []string) bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if slices.ContainsFunc(readCalls(p.log), match) {
+			return
+		}
+		if time.Now().After(deadline) {
+			p.cmd.Process.Kill()
+			t.Fatalf("docker was never called as expected; calls = %q", readCalls(p.log))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func isSession(call []string) bool {
+	return len(call) > 1 && call[0] == "exec" && (call[1] == "-it" || call[1] == "-i")
+}
+
+// The mock logs one line per call, arguments separated by NUL. What follows
+// the last newline is a call still being written, and is left out.
 func readCalls(log string) [][]string {
 	var calls [][]string
 	data, _ := os.ReadFile(log)
-	for _, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+	lines := strings.Split(string(data), "\n")
+	for _, line := range lines[:len(lines)-1] {
 		if line != "" {
 			calls = append(calls, strings.Split(line, "\x00"))
 		}
@@ -127,6 +174,13 @@ func readCalls(log string) [][]string {
 func TestHelp(t *testing.T) {
 	r := runPipod(t, nil, "--help")
 	if r.code != 0 || !strings.HasPrefix(r.stdout, "Usage: pipod [claude|codex|junie]") || len(r.calls) != 0 {
+		t.Errorf("code = %d, stdout = %q, docker calls = %v", r.code, r.stdout, r.calls)
+	}
+}
+
+func TestVersion(t *testing.T) {
+	r := runPipod(t, nil, "--version")
+	if r.code != 0 || !strings.HasPrefix(r.stdout, "pipod ") || len(strings.TrimSpace(r.stdout)) == len("pipod") || len(r.calls) != 0 {
 		t.Errorf("code = %d, stdout = %q, docker calls = %v", r.code, r.stdout, r.calls)
 	}
 }
@@ -145,7 +199,7 @@ func TestSessionInExistingContainer(t *testing.T) {
 	}
 	var session []string
 	for _, c := range r.callsTo("exec") {
-		if c[1] == "-it" {
+		if isSession(c) {
 			session = c
 		}
 	}
@@ -157,6 +211,10 @@ func TestSessionInExistingContainer(t *testing.T) {
 	}
 	if len(r.callsTo("build"))+len(r.callsTo("run"))+len(r.callsTo("kill")) != 0 {
 		t.Errorf("docker calls = %q", r.calls)
+	}
+	// stdout is the agent's alone; pipod's own messages are on stderr.
+	if r.stdout != "" || !strings.Contains(r.stderr, "Starting a new Codex CLI session") {
+		t.Errorf("stdout = %q, stderr = %q", r.stdout, r.stderr)
 	}
 }
 
@@ -179,6 +237,12 @@ func TestNewContainerIsBuiltFromTheEmbeddedDockerfile(t *testing.T) {
 	if !slices.Contains(builds[0], "pipod-claude") || !slices.Contains(builds[0], fmt.Sprintf("HOST_UID=%d", os.Getuid())) {
 		t.Errorf("build = %q", builds[0])
 	}
+	// The Dockerfile reaches docker on stdin, so nothing has to be written
+	// anywhere docker could fail to see it.
+	dockerfile, _ := os.ReadFile(r.log + ".dockerfile")
+	if builds[0][len(builds[0])-1] != "-" || !bytes.Contains(dockerfile, []byte("@anthropic-ai/claude-code")) {
+		t.Errorf("build = %q, its stdin = %q", builds[0], dockerfile)
+	}
 	if !slices.Contains(runs[0], "--init") || !slices.Contains(runs[0], "CLAUDE_CONFIG_DIR=/home/ubuntu/.claude") {
 		t.Errorf("run = %q", runs[0])
 	}
@@ -188,13 +252,18 @@ func TestAutoStopOutlivesPipod(t *testing.T) {
 	// TOP_N=2 is init + sleep: idle, so the container is killed in the
 	// background. Entering through an exited container skips the wait-for-stop loop.
 	r := runPipod(t, []string{"DOCKER_MOCK_STATE=exited", "DOCKER_MOCK_TOP_N=2"})
-	if r.code != 0 || !strings.Contains(r.stdout, "Stopping pipod-") {
-		t.Fatalf("code = %d, stdout = %q", r.code, r.stdout)
+	if r.code != 0 || !strings.Contains(r.stderr, "Stopping pipod-") {
+		t.Fatalf("code = %d, stderr = %q", r.code, r.stderr)
 	}
-	// pipod doesn't wait for the kill, so it may land after pipod has exited.
+	waitForKill(t, r.log)
+}
+
+// pipod doesn't wait for the kill, so it may land after pipod has exited.
+func waitForKill(t *testing.T, log string) {
+	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		calls := readCalls(r.log)
+		calls := readCalls(log)
 		if last := calls[len(calls)-1]; last[0] == "kill" && strings.HasPrefix(last[1], "pipod-") {
 			return
 		}
@@ -203,6 +272,60 @@ func TestAutoStopOutlivesPipod(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+func TestSignalDuringStartupAbortsBeforeTheSession(t *testing.T) {
+	for sig, code := range map[syscall.Signal]int{syscall.SIGINT: 130, syscall.SIGTERM: 143} {
+		p := startPipod(t, []string{"DOCKER_MOCK_STATE=running", "DOCKER_MOCK_TOP_N=3", "DOCKER_MOCK_HANG=probe"}, "-nn")
+		p.untilCall(t, func(c []string) bool { return c[0] == "exec" && slices.Contains(c, "node") })
+		// To pipod alone, as `kill` does: docker isn't told by anyone else, so
+		// pipod has to pass it on rather than wait for the probe to finish.
+		started := time.Now()
+		p.cmd.Process.Signal(sig)
+		r := p.wait(t)
+		if r.code != code {
+			t.Errorf("%v: code = %d, want %d; stderr = %q", sig, r.code, code, r.stderr)
+		}
+		if took := time.Since(started); took > 10*time.Second {
+			t.Errorf("%v: pipod took %v to quit", sig, took)
+		}
+		if slices.ContainsFunc(r.calls, isSession) {
+			t.Errorf("%v: a session was started anyway: %q", sig, r.calls)
+		}
+		// The interrupted probe says nothing about the network.
+		if strings.Contains(r.stderr, "pipod:") {
+			t.Errorf("%v: stderr = %q", sig, r.stderr)
+		}
+	}
+}
+
+func TestClosingTheTerminalStillStopsTheContainer(t *testing.T) {
+	p := startPipod(t, []string{"DOCKER_MOCK_STATE=exited", "DOCKER_MOCK_TOP_N=2", "DOCKER_MOCK_HANG=session"})
+	p.untilCall(t, isSession)
+	// A hangup goes to the whole foreground process group, and more than
+	// once: from the shell, and from the kernel when the shell exits. The
+	// later ones find pipod cleaning up, so they keep coming here until it
+	// is done: neither pipod nor the docker commands of its cleanup may die
+	// of them.
+	exited := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-exited:
+				return
+			default:
+				syscall.Kill(-p.cmd.Process.Pid, syscall.SIGHUP)
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+	r := p.wait(t)
+	close(exited)
+	if r.code != 129 {
+		t.Errorf("code = %d, want 129", r.code)
+	}
+	t.Logf("stderr = %q", r.stderr)
+	waitForKill(t, r.log)
 }
 
 func TestStop(t *testing.T) {

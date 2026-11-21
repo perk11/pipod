@@ -43,7 +43,7 @@ func TestSpecInvariants(t *testing.T) {
 			}
 			seenKey[s.Key], seenPrefix[s.ContainerPrefix], seenImage[s.ImageTag] = true, true, true
 
-			if !images.Has(s.Key) {
+			if _, err := images.Dockerfile(s.Key); err != nil {
 				t.Errorf("no images/%s/Dockerfile", s.Key)
 			}
 			if !strings.HasPrefix(s.ConfigMountDest, agent.ContainerHome+"/") {

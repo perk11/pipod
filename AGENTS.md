@@ -21,7 +21,7 @@ the binary (`go:embed`) so it runs without its source checkout.
 | `internal/state/` | Host-side `~/.pipod` preparation: legacy migration, root-ownership recovery, directory creation, config bootstrap. |
 | `internal/hostenv/` | Facts read from the host: timezone, git identity. |
 | `internal/app/` | Orchestration: the `stop`, `update`, and session flows (`lifecycle.go`, `session.go`), `--no-network` (`network.go`), and mount-drift detection (`drift.go`). |
-| `images/images.go` | Embeds the four build contexts; `WriteContext` materializes one into a temp dir for `docker build`. |
+| `images/images.go` | Embeds the four Dockerfiles; `Dockerfile(key)` returns one. `docker build` reads it from stdin, so there is **no build context**: a Dockerfile can't `COPY`/`ADD` files from the repo (`TestDockerfilesNeedNoBuildContext`). |
 | `images/pi/Dockerfile`                               | Ubuntu-based image: Node 22 + `npm` (distro packages, not nodesource), `fd`, `ripgrep`, pi installed globally, a `ubuntu` user uid/gid-mapped to the host. |
 | `images/claude/Dockerfile`                           | Same base/user setup, plus `git` and `gh` (Claude Code's built-in GitHub workflows shell out to `gh`), `jq`, and `less`; no `fd` (Claude Code's Glob tool never shells out to it). Installs `@anthropic-ai/claude-code` globally. Used when invoked as `pipod claude`.                                      |
 | `images/codex/Dockerfile`                            | Same base/user setup, plus `git` (no `fd`/`ripgrep` — Codex has built-in search); installs `@openai/codex` globally. Used when invoked as `pipod codex`.            |
@@ -125,10 +125,27 @@ container prefix, config/override/data mounts, env, bootstrap file set, run and 
 - **Reuse vs recreate**: `pipod` reuses an existing container for the workspace/agent (`docker start` + `docker
   exec`); `pipod -r` force-recreates it. The image is built whenever a container is created (layer-cached, so cheap
   when unchanged), not when one is reused. A reused container whose mounts no longer match what pipod would create
-  (`drift.go`) triggers a prompt to recreate it.
-- **Exit code and auto-stop**: pipod exits with the agent's (or shell's, or updater's) exit code. After a session
-  ends, whatever its exit code, the container is stopped in the background if only its idle processes (init +
-  `sleep`) remain.
+  (`drift.go`) triggers a prompt to recreate it. Recreating discards what was installed in the container, so only an
+  answer typed at a terminal counts: if stdin is not a terminal (piped input, a script), or ends without an answer,
+  the container is kept with a warning and stdin is left untouched for the session.
+- **Output**: stdout carries only the agent's (or shell's, or updater's) output, plus `--help`/`--version`. pipod's
+  own progress messages, warnings, and the `docker build` log go to stderr, so `pipod --no-tty -- --print … > out.txt`
+  captures just the agent.
+- **Exit code and auto-stop**: pipod exits with the agent's (or shell's, or updater's) exit code; if docker was
+  killed by a signal, that is `128 + signal`, as a shell reports it. After a session or update ends, whatever its
+  exit code, the container is stopped in the background if it is running with only its idle processes (init +
+  `sleep`) left. If pipod can't tell (docker fails to list the processes), it warns and leaves the container running
+  rather than risk killing another session's container.
+- **Signals**: `cmd/pipod` turns SIGINT, SIGHUP, and SIGTERM into cancellation of the context that is threaded
+  through every flow and docker call. Cancellation sends SIGTERM to the docker command that is running, keeps any
+  further one from starting, and makes pipod exit with `128 + signal` — in particular, a Ctrl-C during startup never
+  ends in a session. The auto-stop still runs (under a detached, time-limited context), which is the reason the
+  signals are caught at all. It starts by ignoring SIGHUP (`App.IgnoreHangup`): a closing terminal sends several, and
+  only an *ignored* signal is inherited by the docker commands the cleanup spawns. A second Ctrl-C kills pipod.
+- **Docker failures are not "missing"**: `Client.Inspect`/`InspectNetwork` report a missing object only when docker
+  says so ("No such …"/"not found"); any other failure (daemon down, no permission) is an error carrying docker's
+  message, so pipod never builds a second container or reports an existing one as absent because docker was
+  unreachable.
 - **Config bootstrap**: on run, missing essential files are copied from the host with `localhost`/`127.0.0.1`
   rewritten to `host.docker.internal`. pi: `models.json`/`auth.json` from `~/.pi/agent/`. Claude: `.credentials.json`
   (auth)/`settings.json` from `~/.claude/`. Codex: `auth.json` (auth)/`config.toml` from `~/.codex/`. Junie:
@@ -149,7 +166,8 @@ in two scenarios: first container creation, **and** reusing an existing containe
 Docker then recreates the missing bind sources as root on `docker start`, and the (previously create-only) ownership fix
 never ran.
 
-`pipod` therefore runs `state.Prepare` on **every** session invocation, before both `docker run` and `docker start`. It first
+`pipod` therefore runs `state.Prepare` on **every** session invocation, before both `docker run` and `docker start`
+(and before the `docker start` of `pipod update`). It first
 `chown`s any root-owned subtree under `~/.pipod` back to the invoking user (`recoverOwnership` scans the config root
 and `chown -R`s each root-owned entry it finds — covering both ancestors that would block `mkdir -p` and stale descendants
 from older mount layouts — via `sudo -n` if available, else exits with the exact command to run), then `mkdir -p`s the
@@ -158,6 +176,8 @@ per-workspace data dirs/files under `~/.pipod/workspaces/<ws>/<agent>/` (`sessio
 Codex; `file-history/` for Claude; `log/` for Junie; plus the `history.jsonl` file for Claude/Codex), and bootstraps the agent's essential
 config (`models.json`/`auth.json` for pi; `.credentials.json`/`settings.json` for Claude; `auth.json`/`config.toml` for
 Codex; `config.json`/`settings.json`/`allowlist.json`/`secure_credentials.json` for Junie) from the host if missing.
+Docker creates a missing bind source as a *directory* even when a file was to be mounted, so an empty directory found
+where `history.jsonl` belongs is replaced by the file (a non-empty one is reported, not deleted).
 
 ## Architecture
 
@@ -173,15 +193,21 @@ Rules that keep this maintainable:
   without a strong reason.
 - **Agent differences are data, not code.** If a change needs `if agent == …` outside `internal/agent`, add a field to
   `agent.Spec` instead. To add an agent: add `internal/agent/<key>.go`, list it in `registry`, add
-  `images/<key>/Dockerfile`, list the directory in the `go:embed` line of `images/images.go`, and add its subcommand
+  `images/<key>/Dockerfile` (embedded by the `*/Dockerfile` pattern in `images/images.go`), and add its subcommand
   to the usage text in `internal/cli`. `TestSpecInvariants` checks the rest.
-- **All side effects go through `app.App`'s fields** (`Docker`, stdio, `RunHost`, `GitIdentity`, `Sleep`, paths). No
-  package reads `os.Args`, the environment, or the cwd except `app.New`. This is what lets every flow be tested
-  in-process against `dockertest.Fake`.
+- **Docker and every other process go through `app.App`'s fields** (`Docker`, `RunHost`, `GitIdentity`), as do stdio,
+  `Sleep`, and signal dispositions (`IgnoreHangup`). No package reads `os.Args`, the environment, or the cwd except
+  `cmd/pipod` and `app.New`. This is what lets every flow be tested in-process against `dockertest.Fake`. The
+  filesystem is the exception: `internal/state`, `hostenv.Timezone`, and `app` itself read and write real files, so
+  tests point `Home`, `Workspace`, and `EtcDir` at throwaway directories instead of faking it.
 - **Every docker command line is built in `internal/docker/client.go`.** `app` calls typed methods and never
   assembles docker arguments itself.
 - **`layout.Slug` and the container-name scheme are a compatibility contract**: existing containers and state
-  directories are keyed by them. Changing either orphans users' containers and session history.
+  directories are keyed by them. Changing either orphans users' containers and session history. One known, accepted
+  difference from the bash script: `Slug` replaces each non-ASCII *character* with one `_`, whatever the locale. The
+  script did the same under a UTF-8 locale but replaced each *byte* under `LC_ALL=C`/POSIX, so a workspace with a
+  non-ASCII path that was only ever used from a non-UTF-8 locale gets a new container name and state directory.
+  Don't "fix" this by making `Slug` depend on the locale.
 
 ## Development
 
@@ -212,7 +238,9 @@ pipod update      # upgrade pi inside its existing container via `sudo -H pi upd
                     # are global npm installs under root-owned /usr/local, so they self-update as root (sudo -H,
                     # HOME pinned to /root so npm's cache doesn't become root-owned in the mounted user home);
                     # Junie updates its user-owned platform binary under ~/.local, so no sudo. Brings the container
-                    # to a running state (start/unpause, never recreate) and runs the agent's self-update in place.
+                    # to a running state (start/unpause, never recreate), runs the agent's self-update in place,
+                    # and stops the container again unless a session is using it.
+pipod --version   # which build this is (the VCS version stamped by the Go toolchain; "+dirty" = uncommitted changes)
 ```
 
 ## Conventions & guardrails

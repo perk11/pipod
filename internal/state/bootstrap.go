@@ -8,14 +8,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+
+	"github.com/perk11/pipod/internal/layout"
 )
 
 // Inside the container the host's loopback is the container's own, so config
 // pointing at a locally served model or gateway is rewritten to the name that
 // reaches the host.
 var loopback = regexp.MustCompile(`localhost|127\.0\.0\.1`)
-
-const hostAlias = "host.docker.internal"
 
 // bootstrap copies the agent's essential config from the host's own agent
 // directory into dstDir. Only missing files are copied, so anything already
@@ -81,7 +81,7 @@ func copyForContainer(src, dst string) error {
 		return err
 	}
 	if !bytes.ContainsRune(data, 0) {
-		data = loopback.ReplaceAll(data, []byte(hostAlias))
+		data = loopback.ReplaceAll(data, []byte(layout.HostAlias))
 	}
 	mode := info.Mode().Perm()
 	if err := os.WriteFile(dst, data, mode); err != nil {

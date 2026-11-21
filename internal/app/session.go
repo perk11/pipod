@@ -20,14 +20,21 @@ import (
 // previous pipod kicked off in the background.
 const stopGracePolls = 15
 
+// The cleanup after a session runs even once pipod has been told to quit, so
+// it must not be able to hang.
+const stopTimeout = 10 * time.Second
+
 // session runs the agent (or a shell) in the workspace's container, creating
 // or reviving the container first, and stops it afterwards if nothing else is
 // using it.
 func (a *App) session(ctx context.Context, l layout.Layout, opts cli.Options) (int, error) {
 	name := l.ContainerName
-	ctr, exists := a.Docker.Inspect(name)
+	ctr, exists, err := a.Docker.Inspect(ctx, name)
+	if err != nil {
+		return 0, err
+	}
 	if exists && opts.Recreate {
-		a.Docker.Remove(name)
+		a.Docker.Remove(ctx, name)
 		exists = false
 	}
 	if exists {
@@ -37,30 +44,47 @@ func (a *App) session(ctx context.Context, l layout.Layout, opts cli.Options) (i
 		}
 		if recreate {
 			a.say("Recreating %s", name)
-			a.Docker.Remove(name)
+			a.Docker.Remove(ctx, name)
 			exists = false
 		}
 	}
 
-	host := state.Host{Out: a.Stdout, UID: a.UID, GID: a.GID, Run: a.RunHost}
-	if err := state.Prepare(l, host); err != nil {
+	if err := state.Prepare(l, a.host()); err != nil {
+		return 0, err
+	}
+	// Nothing above stops for a signal by itself.
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 
-	var err error
 	if exists {
 		err = a.bringUp(ctx, name)
 	} else {
-		err = a.create(l, opts)
+		err = a.create(ctx, l, opts)
 	}
 	if err != nil {
 		return 0, err
 	}
 
+	code, err := a.runIn(ctx, l, opts)
+	// However the session ended, and even if a signal kept it from starting:
+	// this is why pipod outlives the signals that end a session.
+	a.stopIfIdle(ctx, name)
+	return code, err
+}
+
+// runIn runs the agent or shell in the workspace's running container.
+func (a *App) runIn(ctx context.Context, l layout.Layout, opts cli.Options) (int, error) {
+	name := l.ContainerName
 	if opts.NoNetwork {
-		a.reportIsolation(name)
+		a.reportIsolation(ctx, name)
 	}
-	a.syncGitIdentity(l)
+	a.syncGitIdentity(ctx, l)
+	// A signal only fails the step it lands in, and those above carry on after
+	// a failure. Without this, an interrupted startup would end in a session.
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 
 	cmd := l.Spec.RunCmd
 	if opts.Command == cli.Shell {
@@ -70,23 +94,19 @@ func (a *App) session(ctx context.Context, l layout.Layout, opts cli.Options) (i
 		a.say("Starting a new %s session inside %s container", l.Spec.Label, name)
 	}
 	cmd = append(append([]string(nil), cmd...), opts.ExtraArgs...)
-	code, err := exitCode(a.Docker.Exec(a.stdio(), name, docker.ExecOptions{Interactive: true, TTY: !opts.NoTTY}, cmd...))
-
-	a.stopIfIdle(name)
-	return code, err
+	return exitCode(a.Docker.Exec(ctx, a.stdio(), name, docker.ExecOptions{Interactive: true, TTY: !opts.NoTTY}, cmd...))
 }
 
-func (a *App) create(l layout.Layout, opts cli.Options) error {
+func (a *App) create(ctx context.Context, l layout.Layout, opts cli.Options) error {
 	name := l.ContainerName
-	a.say("Building a new container %s", name)
-	contextDir, cleanup, err := images.WriteContext(l.Spec.Key)
+	dockerfile, err := images.Dockerfile(l.Spec.Key)
 	if err != nil {
 		return err
 	}
-	defer cleanup()
-	err = a.Docker.Build(docker.Stdio{Out: a.Stdout, Err: a.Stderr}, docker.BuildOptions{
+	a.say("Building a new container %s", name)
+	err = a.Docker.Build(ctx, a.Stderr, docker.BuildOptions{
 		Tag:        l.Spec.ImageTag,
-		ContextDir: contextDir,
+		Dockerfile: dockerfile,
 		NoCache:    opts.NoCache,
 		// The image maps its user to these, so files written in the container
 		// are owned by the host user.
@@ -99,13 +119,13 @@ func (a *App) create(l layout.Layout, opts cli.Options) error {
 	create := docker.CreateOptions{
 		Name:     name,
 		Image:    l.Spec.ImageTag,
-		AddHosts: []string{hostAlias + ":host-gateway"},
+		AddHosts: []string{layout.HostAlias + ":host-gateway"},
 		Env:      append([]string(nil), l.Spec.Env...),
 		Binds:    l.Binds(isDir(l.OverrideDir)),
 		Workdir:  layout.Workdir,
 	}
 	if opts.NoNetwork {
-		create.Network, create.AddHosts, err = a.isolatedNetwork()
+		create.Network, create.AddHosts, err = a.isolatedNetwork(ctx)
 		if err != nil {
 			return err
 		}
@@ -116,7 +136,7 @@ func (a *App) create(l layout.Layout, opts cli.Options) error {
 	}
 
 	a.say("Starting container %s", name)
-	if err := a.Docker.CreateIdle(a.Stderr, create); err != nil {
+	if err := a.Docker.CreateIdle(ctx, a.Stderr, create); err != nil {
 		return fmt.Errorf("creating container %s: %w", name, err)
 	}
 	return nil
@@ -125,7 +145,10 @@ func (a *App) create(l layout.Layout, opts cli.Options) error {
 // bringUp gets an existing container running and ready for a session.
 func (a *App) bringUp(ctx context.Context, name string) error {
 	for waited := 0; ; waited++ {
-		ctr, exists := a.Docker.Inspect(name)
+		ctr, exists, err := a.Docker.Inspect(ctx, name)
+		if err != nil {
+			return err
+		}
 		if !exists {
 			return fmt.Errorf("container %s disappeared while waiting for it", name)
 		}
@@ -133,8 +156,11 @@ func (a *App) bringUp(ctx context.Context, name string) error {
 		case docker.StatusRunning:
 			// Running with only the idle processes left usually means the
 			// previous session's background stop hasn't landed yet. Starting a
-			// session now would have it killed underneath us.
-			if a.isIdle(name, ctr) && waited < stopGracePolls {
+			// session now would have it killed underneath us. Not being able to
+			// list the processes is taken the same way: the likely reason is
+			// that the stop landed just after the container was inspected.
+			idle, err := a.isIdle(ctx, name, ctr)
+			if (idle || err != nil) && waited < stopGracePolls {
 				if waited == 0 {
 					a.say("Waiting for %s to finish stopping", name)
 				}
@@ -142,7 +168,7 @@ func (a *App) bringUp(ctx context.Context, name string) error {
 			}
 			return nil
 		case docker.StatusExited, docker.StatusDead, docker.StatusCreated, docker.StatusPaused:
-			return a.resume(name, ctr)
+			return a.resume(ctx, name, ctr)
 		default:
 			if waited == 0 {
 				a.say("Waiting for %s to reach a stable state", name)
@@ -158,19 +184,40 @@ func (a *App) bringUp(ctx context.Context, name string) error {
 // running in it. With --init that is docker-init plus the sleep. Containers
 // created before pipod used --init have only the sleep; they are reused as-is
 // until recreated.
-func (a *App) isIdle(name string, ctr docker.Container) bool {
+func (a *App) isIdle(ctx context.Context, name string, ctr docker.Container) (bool, error) {
 	idle := 1
 	if ctr.Init {
 		idle = 2
 	}
-	return a.Docker.ProcessCount(name) <= idle
+	count, err := a.Docker.ProcessCount(ctx, name)
+	return count <= idle, err
 }
 
 // stopIfIdle stops the container once the last session in it has ended. The
 // kill is not waited for, so pipod returns to the prompt immediately.
-func (a *App) stopIfIdle(name string) {
-	ctr, exists := a.Docker.Inspect(name)
-	if !exists || !a.isIdle(name, ctr) {
+func (a *App) stopIfIdle(ctx context.Context, name string) {
+	// What ended the session mustn't end the cleanup too. A closing terminal
+	// sends SIGHUP more than once; the docker commands below have to be
+	// started ignoring it, as catching it here wouldn't protect them.
+	a.IgnoreHangup()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopTimeout)
+	defer cancel()
+
+	ctr, exists, err := a.Docker.Inspect(ctx, name)
+	if err == nil && (!exists || ctr.Status != docker.StatusRunning) {
+		return
+	}
+	idle := false
+	if err == nil {
+		idle, err = a.isIdle(ctx, name, ctr)
+	}
+	if err != nil {
+		// Another session may be using the container; without knowing that
+		// none is, it isn't pipod's to kill.
+		a.warn("warning: couldn't tell whether %s is idle, so it is left running: %v", name, err)
+		return
+	}
+	if !idle {
 		return
 	}
 	a.say("Stopping %s", name)
@@ -182,14 +229,16 @@ func (a *App) stopIfIdle(name string) {
 // rather than passed as GIT_AUTHOR_*/GIT_COMMITTER_* because those would
 // override the config of any repo inside the container. The write itself
 // creates ~/.gitconfig, so this normally happens once per container.
-func (a *App) syncGitIdentity(l layout.Layout) {
+func (a *App) syncGitIdentity(ctx context.Context, l layout.Layout) {
 	name := l.ContainerName
-	if a.Docker.ExecQuiet(name, "test", "-e", agent.ContainerHome+"/.gitconfig") {
+	if a.Docker.ExecQuiet(ctx, name, "test", "-e", agent.ContainerHome+"/.gitconfig") {
 		return
 	}
 	for _, setting := range a.GitIdentity(l.Workspace) {
-		if !a.Docker.ExecQuiet(name, "git", "config", "--global", setting.Key, setting.Value) {
-			a.warn("warning: couldn't set the git identity inside %s.", name)
+		if !a.Docker.ExecQuiet(ctx, name, "git", "config", "--global", setting.Key, setting.Value) {
+			if ctx.Err() == nil {
+				a.warn("warning: couldn't set the git identity inside %s.", name)
+			}
 			return
 		}
 	}
