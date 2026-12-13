@@ -42,6 +42,7 @@ func Slug(path string) string {
 }
 
 type Layout struct {
+	NoNetwork bool
 	Spec      agent.Spec
 	Workspace string
 	StateDir  string
@@ -71,6 +72,7 @@ func New(home, workspace string, spec agent.Spec, noNetwork bool) Layout {
 		name += "-nonet"
 	}
 	return Layout{
+		NoNetwork:       noNetwork,
 		Spec:            spec,
 		Workspace:       workspace,
 		StateDir:        stateDir,
@@ -92,10 +94,17 @@ func (l Layout) DataFiles() []string {
 	return l.dataPaths(l.Spec.DataFiles)
 }
 
+func (l Layout) dataPath(m agent.Mount) string {
+	if m.PerContainer && l.NoNetwork {
+		return filepath.Join(l.AgentDir, m.Name+"-nonet")
+	}
+	return filepath.Join(l.AgentDir, m.Name)
+}
+
 func (l Layout) dataPaths(mounts []agent.Mount) []string {
 	paths := make([]string, len(mounts))
 	for i, m := range mounts {
-		paths[i] = filepath.Join(l.AgentDir, m.Name)
+		paths[i] = l.dataPath(m)
 	}
 	return paths
 }
@@ -115,7 +124,7 @@ func (l Layout) Binds(overrideExists bool) []docker.Bind {
 		binds = append(binds, sharedMount, docker.Bind{Source: l.OverrideDir, Dest: s.OverrideDest})
 	}
 	for _, m := range append(append([]agent.Mount(nil), s.DataDirs...), s.DataFiles...) {
-		binds = append(binds, docker.Bind{Source: filepath.Join(l.AgentDir, m.Name), Dest: m.Dest})
+		binds = append(binds, docker.Bind{Source: l.dataPath(m), Dest: m.Dest})
 	}
 	return binds
 }

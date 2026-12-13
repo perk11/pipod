@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/perk11/pipod/internal/agent"
 	"github.com/perk11/pipod/internal/docker"
 	"github.com/perk11/pipod/internal/docker/dockertest"
 	"github.com/perk11/pipod/internal/hostenv"
@@ -403,6 +404,10 @@ func TestUpdateFailsWhenTheContainerWontStart(t *testing.T) {
 // --- session: the exec ---
 
 func TestSessionExec(t *testing.T) {
+	codex, _ := agent.Lookup("codex")
+	codexCmd := func(args ...string) []string {
+		return append(slices.Clone(codex.RunCmd), args...)
+	}
 	cases := []struct {
 		name  string
 		args  []string
@@ -411,8 +416,13 @@ func TestSessionExec(t *testing.T) {
 	}{
 		{"pi with no args", nil, []string{"-it"}, []string{"pi"}},
 		{"-- forwards args verbatim", []string{"--", "--print", "hello world"}, []string{"-it"}, []string{"pi", "--print", "hello world"}},
-		{"--no-tty drops the pseudo-tty", []string{"--no-tty", "--", "--print", "summary"}, []string{"-i"}, []string{"pi", "--print", "summary"}},
-		{"codex args follow its default flags", []string{"codex", "--", "arg1", "arg2"}, []string{"-it"}, []string{"codex", "--yolo", "arg1", "arg2"}},
+		{"--no-tty drops the pseudo-tty", []string{"--no-tty", "--", "--print", "summary"}, []string{"-i", "--env=PIPOD_NO_TTY=1"}, []string{"pi", "--print", "summary"}},
+		{"codex plain", []string{"codex"}, []string{"-it"}, codexCmd()},
+		{"codex offline", []string{"codex", "-nn"}, []string{"-it", "--env=PIPOD_NO_NETWORK=1"}, codexCmd()},
+		{"codex piped", []string{"codex", "--no-tty", "--", "exec", "task"}, []string{"-i", "--env=PIPOD_NO_TTY=1"}, codexCmd("exec", "task")},
+		{"codex resume picker", []string{"codex", "--", "resume"}, []string{"-it"}, codexCmd("resume")},
+		{"codex resume latest", []string{"codex", "--", "resume", "--last"}, []string{"-it"}, codexCmd("resume", "--last")},
+		{"codex explicit flag passed once", []string{"codex", "--", "--yolo", "resume", "session name"}, []string{"-it"}, codexCmd("--yolo", "resume", "session name")},
 		{"claude", []string{"claude", "--", "--permission-mode", "plan"}, []string{"-it"}, []string{"claude", "--permission-mode", "plan"}},
 		{"junie", []string{"junie", "--", "--plan"}, []string{"-it"}, []string{"junie", "--plan"}},
 		{"bash gets the extra args", []string{"bash", "--", "-c", "echo hi"}, []string{"-it"}, []string{"bash", "-c", "echo hi"}},

@@ -16,6 +16,15 @@ type Mount struct {
 	Name string
 	// Dest is the absolute path inside the container.
 	Dest string
+	// PerContainer separates runtime files between network modes too.
+	PerContainer bool
+}
+
+// TOMLDefault seeds a top-level string unless the host already sets it
+// or an alternative key that selects the same policy.
+type TOMLDefault struct {
+	Key, Value  string
+	Alternative string
 }
 
 // Spec is everything that differs between agents.
@@ -54,6 +63,9 @@ type Spec struct {
 	HostConfigDir  string
 	BootstrapFiles []string
 	BootstrapDirs  []string
+	// BootstrapTOML supplies defaults by BootstrapFiles name, even when
+	// the host has no file to copy.
+	BootstrapTOML map[string][]TOMLDefault
 
 	RunCmd    []string
 	UpdateCmd []string

@@ -85,7 +85,7 @@ func Prepare(l layout.Layout, h Host) error {
 		targets = append(targets, l.OverrideDir)
 	}
 	for _, target := range targets {
-		if err := bootstrap(l.HostConfigDir, target, l.Spec.BootstrapFiles, l.Spec.BootstrapDirs, h.Out); err != nil {
+		if err := bootstrap(l, target, h.Out); err != nil {
 			return err
 		}
 	}

@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/perk11/pipod/internal/agent"
+	"github.com/perk11/pipod/internal/docker"
 	"github.com/perk11/pipod/internal/layout"
 )
 
@@ -417,5 +418,87 @@ func TestPrepareRecoversOwnershipBeforeCreatingAnything(t *testing.T) {
 	}
 	if !chowned || !isDir(l.SharedConfigDir) {
 		t.Errorf("chowned = %v, shared config dir exists = %v", chowned, isDir(l.SharedConfigDir))
+	}
+}
+
+func TestCodexFirstStartDefaults(t *testing.T) {
+	const sandbox = "sandbox_mode = \"danger-full-access\"\n"
+	const approval = "approval_policy = \"never\"\n"
+	const defaults = sandbox + approval
+	const profile = "[profiles.review]\nsandbox_mode = 'read-only'\n"
+	for _, tc := range []struct{ name, src, want string }{
+		{"no host file", "", defaults},
+		{"before sections", "# approval_policy = 'on-request'\n" + profile, defaults + "# approval_policy = 'on-request'\n" + profile},
+		{"sandbox set", "sandbox_mode='read-only'\n", approval + "sandbox_mode='read-only'\n"},
+		{"approval set", "'approval_policy' = 'on-request'\n", sandbox + "'approval_policy' = 'on-request'\n"},
+		{"permission profile", "default_permissions = ':workspace'\n", approval + "default_permissions = ':workspace'\n"},
+		{"both set", defaults, defaults},
+		{"loopback", "url = 'http://localhost'\n", defaults + "url = 'http://host.docker.internal'\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newLayout(t, t.TempDir(), "codex")
+			src := l.HostConfigDir + "/config.toml"
+			wantMode := os.FileMode(0600)
+			if tc.src != "" {
+				wantMode = 0640
+				write(t, src, tc.src, wantMode)
+			}
+			if err := os.MkdirAll(l.OverrideDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := Prepare(l, host(io.Discard)); err != nil {
+				t.Fatal(err)
+			}
+			for _, dir := range []string{l.SharedConfigDir, l.OverrideDir} {
+				path := dir + "/config.toml"
+				if got := read(t, path); got != tc.want {
+					t.Errorf("%s = %q, want %q", path, got, tc.want)
+				}
+				if got := mode(t, path); got != wantMode {
+					t.Errorf("config mode = %o, want %o", got, wantMode)
+				}
+				write(t, path, "# edited\n", 0600)
+			}
+			if err := Prepare(l, host(io.Discard)); err != nil {
+				t.Fatal(err)
+			}
+			for _, dir := range []string{l.SharedConfigDir, l.OverrideDir} {
+				if got := read(t, dir+"/config.toml"); got != "# edited\n" {
+					t.Errorf("existing config changed: %q", got)
+				}
+			}
+			if tc.src == "" && exists(src) || tc.src != "" && read(t, src) != tc.src {
+				t.Error("host config changed")
+			}
+		})
+	}
+}
+
+func TestCodexInstallationIDPerWorkspace(t *testing.T) {
+	home := t.TempDir()
+	first := newLayout(t, home, "codex")
+	second := layout.New(home, "/w/another", first.Spec, false)
+	for _, l := range []layout.Layout{first, second} {
+		if err := Prepare(l, host(io.Discard)); err != nil {
+			t.Fatal(err)
+		}
+		path := l.AgentDir + "/state/installation_id"
+		if got := read(t, path); got != "" {
+			t.Fatalf("new workspace inherited an installation ID: %q", got)
+		}
+		for _, override := range []bool{false, true} {
+			if !slices.ContainsFunc(l.Binds(override), func(b docker.Bind) bool {
+				return b.Dest == "/home/ubuntu/.codex/installation_id" && b.Source == path
+			}) {
+				t.Fatalf("missing installation ID mount for %s", l.Workspace)
+			}
+		}
+		write(t, path, l.Workspace, 0644)
+	}
+	if err := Prepare(first, host(io.Discard)); err != nil {
+		t.Fatal(err)
+	}
+	if read(t, first.AgentDir+"/state/installation_id") != first.Workspace {
+		t.Fatal("installation ID lost on reuse")
 	}
 }

@@ -86,15 +86,22 @@ func (a *App) runIn(ctx context.Context, l layout.Layout, opts cli.Options) (int
 		return 0, err
 	}
 
+	execOpts := docker.ExecOptions{Interactive: true, TTY: !opts.NoTTY}
 	cmd := l.Spec.RunCmd
 	if opts.Command == cli.Shell {
 		cmd = []string{"bash"}
 		a.say("Opening bash shell inside %s container", name)
 	} else {
+		if opts.NoNetwork {
+			execOpts.Env = append(execOpts.Env, "PIPOD_NO_NETWORK=1")
+		}
+		if opts.NoTTY {
+			execOpts.Env = append(execOpts.Env, "PIPOD_NO_TTY=1")
+		}
 		a.say("Starting a new %s session inside %s container", l.Spec.Label, name)
 	}
 	cmd = append(append([]string(nil), cmd...), opts.ExtraArgs...)
-	return exitCode(a.Docker.Exec(ctx, a.stdio(), name, docker.ExecOptions{Interactive: true, TTY: !opts.NoTTY}, cmd...))
+	return exitCode(a.Docker.Exec(ctx, a.stdio(), name, execOpts, cmd...))
 }
 
 func (a *App) create(ctx context.Context, l layout.Layout, opts cli.Options) error {

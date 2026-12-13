@@ -2,6 +2,7 @@ package layout_test
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/perk11/pipod/internal/agent"
@@ -144,6 +145,22 @@ func TestManages(t *testing.T) {
 	for dest, want := range cases {
 		if got := l.Manages(dest); got != want {
 			t.Errorf("Manages(%q) = %v, want %v", dest, got, want)
+		}
+	}
+}
+
+func TestCodexServerDirectories(t *testing.T) {
+	for _, offline := range []bool{false, true} {
+		l := layout.New("/home/me", "/w/proj", spec(t, "codex"), offline)
+		for _, dir := range []string{"app-server-control", "app-server-daemon"} {
+			src := l.AgentDir + "/" + dir
+			if offline {
+				src += "-nonet"
+			}
+			want := docker.Bind{Source: src, Dest: "/home/ubuntu/.codex/" + dir}
+			if !slices.Contains(l.DataDirs(), src) || !slices.Contains(l.Binds(true), want) || !slices.Contains(l.Binds(false), want) {
+				t.Errorf("missing directory or bind for %v", want)
+			}
 		}
 	}
 }

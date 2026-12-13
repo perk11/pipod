@@ -4,8 +4,8 @@
 # pipod uses.
 #
 # Behavior is controlled by env vars read at call time:
-#   DOCKER_MOCK_LOG     file to append the calls to, one per line with the
-#                       arguments separated by NUL. Required: the files that
+#   DOCKER_MOCK_LOG     file to append calls to, ending each with NUL + newline.
+#                       Arguments are separated by NUL. Files that
 #                       carry state between calls are kept next to it.
 #   DOCKER_MOCK_STATE   the container's state to begin with: "running" |
 #                       "exited" | "paused" | "created" | "dead" | "missing"
@@ -36,7 +36,7 @@ log() {
         for _arg in "$@"; do
             printf '\0%s' "$_arg"
         done
-        printf '\n'
+        printf '\0\n'
     } >> "$LOG"
 }
 

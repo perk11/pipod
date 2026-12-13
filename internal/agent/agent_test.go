@@ -1,6 +1,7 @@
 package agent_test
 
 import (
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -66,13 +67,17 @@ func TestSpecInvariants(t *testing.T) {
 }
 
 func TestCommands(t *testing.T) {
+	script, err := os.ReadFile("codex-session.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
 	cases := []struct {
 		key         string
 		run, update []string
 	}{
 		{"pi", []string{"pi"}, []string{"sudo", "-H", "pi", "update", "--self"}},
 		{"claude", []string{"claude"}, []string{"sudo", "-H", "claude", "update"}},
-		{"codex", []string{"codex", "--yolo"}, []string{"sudo", "-H", "codex", "update"}},
+		{"codex", []string{"bash", "-c", string(script), "pipod-codex"}, []string{"sudo", "-H", "codex", "update"}},
 		{"junie", []string{"junie"}, []string{"junie", "update"}},
 	}
 	for _, c := range cases {
@@ -148,11 +153,17 @@ func TestCodex(t *testing.T) {
 		{Name: "sessions", Dest: "/home/ubuntu/.codex/sessions"},
 		{Name: "state", Dest: "/home/ubuntu/.codex/state"},
 		{Name: "log", Dest: "/home/ubuntu/.codex/log"},
+		{Name: "app-server-control", Dest: "/home/ubuntu/.codex/app-server-control", PerContainer: true},
+		{Name: "app-server-daemon", Dest: "/home/ubuntu/.codex/app-server-daemon", PerContainer: true},
 	}
 	if !reflect.DeepEqual(s.DataDirs, wantDirs) {
 		t.Errorf("DataDirs = %v", s.DataDirs)
 	}
-	if !reflect.DeepEqual(s.DataFiles, []agent.Mount{{Name: "history.jsonl", Dest: "/home/ubuntu/.codex/history.jsonl"}}) {
+	wantFiles := []agent.Mount{
+		{Name: "history.jsonl", Dest: "/home/ubuntu/.codex/history.jsonl"},
+		{Name: "state/installation_id", Dest: "/home/ubuntu/.codex/installation_id"},
+	}
+	if !reflect.DeepEqual(s.DataFiles, wantFiles) {
 		t.Errorf("DataFiles = %v", s.DataFiles)
 	}
 }

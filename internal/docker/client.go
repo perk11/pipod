@@ -215,6 +215,7 @@ func (c Client) Remove(ctx context.Context, name string) {
 }
 
 type ExecOptions struct {
+	Env         []string
 	Interactive bool
 	TTY         bool
 }
@@ -230,6 +231,9 @@ func (c Client) Exec(ctx context.Context, stdio Stdio, name string, o ExecOption
 		args = append(args, "-i")
 	case o.TTY:
 		args = append(args, "-t")
+	}
+	for _, entry := range o.Env {
+		args = append(args, "--env="+entry)
 	}
 	args = append(args, name)
 	return c.Runner.Run(ctx, stdio, append(args, cmd...)...)

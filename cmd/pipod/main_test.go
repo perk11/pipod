@@ -157,12 +157,12 @@ func isSession(call []string) bool {
 	return len(call) > 1 && call[0] == "exec" && (call[1] == "-it" || call[1] == "-i")
 }
 
-// The mock logs one line per call, arguments separated by NUL. What follows
-// the last newline is a call still being written, and is left out.
+// Commands can contain embedded scripts with newlines. The mock terminates
+// each call with NUL + newline. Ignore a final call still being written.
 func readCalls(log string) [][]string {
 	var calls [][]string
 	data, _ := os.ReadFile(log)
-	lines := strings.Split(string(data), "\n")
+	lines := strings.Split(string(data), "\x00\n")
 	for _, line := range lines[:len(lines)-1] {
 		if line != "" {
 			calls = append(calls, strings.Split(line, "\x00"))
@@ -193,7 +193,7 @@ func TestUnknownOption(t *testing.T) {
 }
 
 func TestSessionInExistingContainer(t *testing.T) {
-	r := runPipod(t, []string{"DOCKER_MOCK_STATE=running", "DOCKER_MOCK_TOP_N=3"}, "codex", "--", "--print", "hello world")
+	r := runPipod(t, []string{"DOCKER_MOCK_STATE=running", "DOCKER_MOCK_TOP_N=3"}, "codex", "--no-tty", "--", "exec", "hello world")
 	if r.code != 0 {
 		t.Fatalf("code = %d, stderr = %q", r.code, r.stderr)
 	}
@@ -203,11 +203,11 @@ func TestSessionInExistingContainer(t *testing.T) {
 			session = c
 		}
 	}
-	if len(session) < 3 || !strings.HasPrefix(session[2], "pipod-codex-") {
+	if len(session) < 8 || session[2] != "--env=PIPOD_NO_TTY=1" || !strings.HasPrefix(session[3], "pipod-codex-") {
 		t.Fatalf("session exec = %q", session)
 	}
-	if want := []string{"codex", "--yolo", "--print", "hello world"}; !reflect.DeepEqual(session[3:], want) {
-		t.Errorf("session command = %q, want %q", session[3:], want)
+	if want := []string{"pipod-codex", "exec", "hello world"}; !reflect.DeepEqual(session[7:], want) {
+		t.Errorf("session arguments = %q, want %q", session[7:], want)
 	}
 	if len(r.callsTo("build"))+len(r.callsTo("run"))+len(r.callsTo("kill")) != 0 {
 		t.Errorf("docker calls = %q", r.calls)

@@ -209,12 +209,49 @@ run; run `codex login` inside the container once if it isn't already set up.
 | `/home/ubuntu/.codex`                | `~/.pipod/workspaces/<ws>/codex/config/`       | Per-workspace config override (replaces the shared config row above when present) |
 | `/home/ubuntu/.codex/sessions`       | `~/.pipod/workspaces/<ws>/codex/sessions/`     | Per-project session transcripts                                  |
 | `/home/ubuntu/.codex/state`          | `~/.pipod/workspaces/<ws>/codex/state/`        | Per-project SQLite state DBs (`state_5.sqlite`, …), via `CODEX_SQLITE_HOME` |
+| `/home/ubuntu/.codex/installation_id` | `~/.pipod/workspaces/<ws>/codex/state/installation_id` | Persistent workspace identity for remote control |
+| `/home/ubuntu/.codex/app-server-control` | `~/.pipod/workspaces/<ws>/codex/app-server-control/` | Local server socket and startup lock |
+| `/home/ubuntu/.codex/app-server-daemon` | `~/.pipod/workspaces/<ws>/codex/app-server-daemon/` | Remote-control preference, process files and logs |
 | `/home/ubuntu/.codex/log`            | `~/.pipod/workspaces/<ws>/codex/log/`          | Per-project logs                                                 |
 | `/home/ubuntu/.codex/history.jsonl`  | `~/.pipod/workspaces/<ws>/codex/history.jsonl` | Per-project prompt history                                       |
 
 > Codex's mutable SQLite state DBs (`state_5.sqlite`, `logs_2/goals_1/memories_1.sqlite`) are relocated out of the
 > shared `CODEX_HOME` via `CODEX_SQLITE_HOME`, because sharing them across projects would corrupt their WAL state and
 > wedge startup with `SQLITE_CANTOPEN`.
+
+When pipod first creates a shared or workspace-specific Codex `config.toml`, it copies the host config
+if available and supplies these missing top-level defaults:
+
+```toml
+sandbox_mode = "danger-full-access"
+approval_policy = "never"
+```
+
+These defaults allow commands without Codex sandboxing or approval prompts inside Docker, including writes
+to mounted host files. Explicit host settings take precedence, including `default_permissions` in place of
+`sandbox_mode`. Existing pipod configs are left untouched.
+
+Use `pipod codex -- resume` to open the session picker or `pipod codex -- resume --last` to continue
+the latest session. Codex uses its configured approval and sandbox settings. pipod no longer adds `--yolo`.
+
+**Codex remote control**
+
+1. Run `pipod codex` in the workspace. When upgrading, accept the recreation prompt to install the new
+   mounts. Recreation preserves mounted files and sessions but discards packages installed in the container.
+2. Sign in with ChatGPT and enable [multi-factor authentication](https://help.openai.com/en/articles/7967234-managing-multi-factor-authentication-mfa)
+   on that account. Type `/rc` in Codex and select **Enable**, then **Add device**.
+3. Keep a local session open while using the device. Codex remembers the setting for this workspace.
+   Use `/rc` → **Disable** to turn it off.
+
+Each workspace has its own installation ID and managed local server. New and resumed interactive sessions
+use that server. Starting Codex with `--no-daemon` or an explicit `--remote` endpoint disables the local
+`/rc` controls. The offline container has separate server directories with a `-nonet` suffix.
+
+When the last participating terminal exits, pipod stops the server it started. This ends remote access
+and can interrupt remote work. A server already running before the first terminal was opened stays running.
+For a new server configuration, pipod disables the separate background updater so the container can stop
+when idle. It imports the old `codex/state/remote-control` opt-in only when creating the settings file.
+Subsequent changes made with `/rc` take precedence.
 
 Junie's config home is the fixed `~/.junie` directory (it has no config-dir environment variable to relocate it, so
 pipod mounts the shared config there directly). It is **shared** across containers while per-project data is isolated
