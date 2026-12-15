@@ -128,6 +128,14 @@ func (f *Fake) Run(ctx context.Context, stdio docker.Stdio, args ...string) erro
 		return f.inspect(out, args[len(args)-1])
 	case "top":
 		return f.top(out)
+	case "image":
+		if args[1] == "inspect" {
+			_, err := io.WriteString(out, "sha256:"+strings.Repeat("a", 64)+"\n")
+			return err
+		}
+	case "save":
+		_, err := io.WriteString(out, "test image archive")
+		return err
 	case "build":
 		f.Dockerfile = nil
 		if stdio.In != nil {

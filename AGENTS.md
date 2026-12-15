@@ -1,18 +1,19 @@
 ## What this project is
 
-`pipod` is a thin wrapper that runs a coding agent — the [pi coding agent](https://github.com/earendil-works/pi),
+`pipod` and `pipod-vm` run a coding agent — the [pi coding agent](https://github.com/earendil-works/pi),
 [Claude Code](https://code.claude.com/), [OpenAI Codex CLI](https://developers.openai.com/codex/cli), or
 [JetBrains Junie CLI](https://junie.jetbrains.com/) — inside an
-isolated Docker container: one persistent container per workspace directory, per agent (selected with the `claude`,
+isolated Docker container (`pipod`) or Microsandbox VM (`pipod-vm`), one environment per workspace and agent (selected with the `claude`,
 `codex`, or `junie` subcommand). **This repo does not contain any agent's source.** Each agent is installed from npm (latest
 version) into the image built from its own `Dockerfile` under `images/pi/`, `images/claude/`, `images/codex/`, or
-`images/junie/`. The only code here is the `pipod` Go program and the four image definitions, which are embedded into
-the binary (`go:embed`) so it runs without its source checkout.
+`images/junie/`. Both Go binaries embed the four image definitions (`go:embed`) so they run without the source checkout.
 
 ## Repository layout
 
 | Path                                          | Role                                                                                                                                                       |
 |-----------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `cmd/pipod-vm/` | Runs local VMs via the shared `internal/entrypoint` and `app.NewVM`. |
+| `internal/microsandbox/` | Installs and verifies the pinned runtime in `~/.pipod/bin/` and drives local VMs through the msb CLI. |
 | `cmd/pipod/` | `main`: wires the real host (stdio, cwd, home, signals) into `app.App` and exits with its code. Its tests run the compiled binary against `testdata/docker-mock`, a fake `docker` executable. |
 | `internal/cli/` | Argument parsing into `cli.Options`, and the `--help` text. Pure; no I/O. |
 | `internal/agent/` | One declarative `agent.Spec` per agent (`pi.go`, `claude.go`, `codex.go`, `junie.go`) plus the registry. **Everything that differs between agents lives here**, as data. |
@@ -26,7 +27,7 @@ the binary (`go:embed`) so it runs without its source checkout.
 | `images/claude/Dockerfile`                           | Same base/user setup, plus `git` and `gh` (Claude Code's built-in GitHub workflows shell out to `gh`), `jq`, and `less`; no `fd` (Claude Code's Glob tool never shells out to it). Installs `@anthropic-ai/claude-code` globally. Used when invoked as `pipod claude`.                                      |
 | `images/codex/Dockerfile`                            | Same base/user setup, plus `git` (no `fd`/`ripgrep` — Codex has built-in search); installs `@openai/codex` globally. Used when invoked as `pipod codex`.            |
 | `images/junie/Dockerfile`                            | Same base/user setup, plus `git`, `curl`, `unzip`; installs `@jetbrains/junie` globally. Its postinstall downloads the platform binary into `~/.local/share/junie`, so the build forces `HOME=/home/ubuntu` so the launcher finds it at runtime (otherwise the build-as-root `HOME=/root` would put it in the wrong place). The build then runs `junie update` once to pre-download the latest release (the npm package is version-pinned and lags behind, so each container would otherwise auto-update and re-download the full binary on first run); the stale npm-pinned version is removed. Auto-update stays enabled. Used when invoked as `pipod junie`. |
-| `Makefile` | `make build` (→ `./pipod`), `make install`, `make test`, `make check` (gofmt + vet + tests). |
+| `Makefile` | `make build` (→ `./pipod` and `./pipod-vm`), `make install`, `make test`, `make check` (gofmt + vet + tests). |
 | `README.md` | User-facing docs. |
 
 All four images install `openssh-client`. It is only a *Recommends* of `git`, which the `--no-install-recommends`
@@ -60,6 +61,15 @@ resolves for glibc tools (`date`, git, python), not just Node.
 > per-project data (`sessions/`, plus `state/` and `log/` for Codex, `file-history/` for Claude, and `log/` for Junie, all bind-mounted
 > over the shared agent home) and an optional `config/` override that replaces the shared agent config for that one
 > workspace.
+
+## How `pipod-vm` works
+
+Docker builds the same embedded image for both runtimes. For VM creation, stream
+`docker save` into `msb load` once per image ID. Reuse needs only Microsandbox.
+VMs mount the shared agent configuration at the override destination, keeping
+the parent directory containing the host executable out of the config mount.
+Session data is under the agent workspace directory in `vm/` or `vm-nonet/`.
+Microsandbox manages disks and imported images in its own local storage.
 
 ## How `pipod` works
 
@@ -212,7 +222,7 @@ Rules that keep this maintainable:
 ## Development
 
 ```bash
-make build   # go build -o pipod ./cmd/pipod
+make build   # build both binaries (also the default make target)
 make test    # go test ./...   (no Docker needed)
 make check   # gofmt + go vet + tests; run before committing
 ```

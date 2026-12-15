@@ -34,4 +34,3 @@ USER ubuntu
 WORKDIR /workspace
 
 ENTRYPOINT ["claude"]
-CMD [""]

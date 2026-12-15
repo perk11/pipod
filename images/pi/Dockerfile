@@ -28,4 +28,3 @@ USER ubuntu
 WORKDIR /workspace
 
 ENTRYPOINT ["pi"]
-CMD [""]

@@ -253,3 +253,21 @@ func (c Client) CreateInternalNetwork(ctx context.Context, stderr io.Writer, nam
 func (c Client) RemoveNetwork(ctx context.Context, name string) error {
 	return c.Runner.Run(ctx, Stdio{}, "network", "rm", name)
 }
+
+// ImageID identifies the exact image to export, even if another build
+// moves the tag between inspection and save.
+func (c Client) ImageID(ctx context.Context, tag string) (string, error) {
+	out, err := c.Runner.Output(ctx, "image", "inspect", "--format", "{{.Id}}", tag)
+	if err != nil {
+		return "", fmt.Errorf("inspecting image %s: %w", tag, err)
+	}
+	id := strings.TrimSpace(string(out))
+	if !strings.HasPrefix(id, "sha256:") || len(id) != 71 {
+		return "", fmt.Errorf("unexpected image ID %q", id)
+	}
+	return id, nil
+}
+
+func (c Client) Save(ctx context.Context, id string, out, stderr io.Writer) error {
+	return c.Runner.Run(ctx, Stdio{Out: out, Err: stderr}, "save", id)
+}

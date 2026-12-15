@@ -123,3 +123,19 @@ func TestUsage(t *testing.T) {
 		}
 	}
 }
+
+func TestVMLimits(t *testing.T) {
+	args := []string{"--cpus=all", "junie", "--disk", "40g", "--memory", "512M", "--", "--cpus", "42"}
+	o, err := cli.ParseVM(args)
+	if err != nil || o.Limits.CPUs != "all" || o.Limits.Disk != "40G" || o.Limits.Memory != "512M" || o.Agent != "junie" || !reflect.DeepEqual(o.ExtraArgs, []string{"--cpus", "42"}) {
+		t.Fatalf("%+v, %v", o, err)
+	}
+	if _, err := cli.Parse(args); err == nil {
+		t.Fatal("Docker accepted VM flags")
+	}
+	for _, bad := range [][]string{{"--memory"}, {"--memory", "-2G"}, {"--disk", "0G"}, {"--disk", "12"}, {"--memory", "1.5G"}, {"--cpus", "0"}, {"--cpus=256"}, {"--cpus", "1", "stop"}} {
+		if _, err := cli.ParseVM(bad); err == nil {
+			t.Errorf("accepted %v", bad)
+		}
+	}
+}

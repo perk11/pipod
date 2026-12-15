@@ -4,8 +4,10 @@ package cli
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/perk11/pipod/internal/agent"
+	"github.com/perk11/pipod/internal/vmconfig"
 )
 
 // Command is what pipod does with the workspace container. The values are
@@ -24,6 +26,7 @@ const (
 )
 
 type Options struct {
+	Limits    vmconfig.Limits
 	Agent     string
 	Command   Command
 	Recreate  bool
@@ -49,8 +52,38 @@ func (e *UnknownOptionError) Error() string {
 // Parse reads args (without the program name) left to right and stops at the
 // first --help, --version, or unknown argument.
 func Parse(args []string) (Options, error) {
+	return parse(args, false)
+}
+
+func ParseVM(args []string) (Options, error) {
+	o, err := parse(args, true)
+	if err == nil && !o.Help && !o.Version && o.Command == Stop && o.Limits != (vmconfig.Limits{}) {
+		return o, fmt.Errorf("VM limits cannot be changed with stop")
+	}
+	return o, err
+}
+
+func parse(args []string, vm bool) (Options, error) {
 	o := Options{Agent: agent.Default}
-	for i, arg := range args {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if vm {
+			flag, value, attached := strings.Cut(arg, "=")
+			switch flag {
+			case "--cpus", "--memory", "--disk":
+				if !attached {
+					i++
+					if i == len(args) {
+						return o, fmt.Errorf("%s requires a value", flag)
+					}
+					value = args[i]
+				}
+				if err := o.Limits.Set(flag[2:], value); err != nil {
+					return o, fmt.Errorf("--%w", err)
+				}
+				continue
+			}
+		}
 		switch arg {
 		case "--":
 			o.ExtraArgs = append([]string(nil), args[i+1:]...)
@@ -124,4 +157,31 @@ Options:
 
 Anything after ` + "`--`" + ` is forwarded to the agent (or to bash in shell mode) as its
 own arguments, e.g. ` + "`pipod -- --print \"summary\"`" + ` runs ` + "`pi --print \"summary\"`" + `.
+`
+
+const VMUsage = `Usage: pipod-vm [claude|codex|junie] [OPTIONS] [COMMAND] [-- ARGS...]
+
+Run pi (default), Claude Code, Codex or Junie in a persistent local Microsandbox VM.
+Downloads Microsandbox into ~/.pipod on first use. Creating or replacing a VM
+requires Docker to build the agent image locally.
+
+Commands:
+  bash              Open bash in the workspace VM
+  stop              Stop the VM and keep its disk
+  update            Update the agent inside an existing VM
+
+Options:
+  --cpus N|all      Set virtual CPUs (default all available logical CPUs)
+  --memory SIZE     Set guest memory (default 8G)
+  --disk SIZE       Set root disk size (default 10G, grow only)
+  -nn, --no-network Allow host services only, using a separate VM
+  -r, --recreate    Replace the VM, discarding its installed packages
+  --no-cache        Skip the Docker build cache when creating a VM
+  --no-tty          Pipe input and output without a pseudo-terminal
+  -h, --help        Show this help
+  --version         Show the build version
+
+Sizes use M (MiB) or G (GiB). Limits persist per VM. Global defaults in
+~/.pipod/config.json apply when creating or replacing a VM.
+Arguments after -- are passed to the agent or bash.
 `

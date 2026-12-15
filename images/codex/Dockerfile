@@ -31,4 +31,3 @@ USER ubuntu
 WORKDIR /workspace
 
 ENTRYPOINT ["codex"]
-CMD [""]

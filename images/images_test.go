@@ -3,6 +3,7 @@ package images
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"io/fs"
 	"strings"
 	"testing"
@@ -37,6 +38,32 @@ func TestDockerfilesNeedNoBuildContext(t *testing.T) {
 			fromAnotherStage := strings.HasPrefix(fields[1], "--from=")
 			if (instruction == "COPY" || instruction == "ADD") && !fromAnotherStage {
 				t.Errorf("images/%s:%d: %s reads from the build context, which doesn't exist", p, n, instruction)
+			}
+		}
+	}
+}
+
+// Microsandbox validates the first CMD element as an executable even when
+// the image has an ENTRYPOINT. An empty string fails before the VM boots.
+func TestDockerfilesNoEmptyCommand(t *testing.T) {
+	paths, err := fs.Glob(dockerfiles, "*/Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range paths {
+		data, err := dockerfiles.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for line := range strings.Lines(string(data)) {
+			fields := strings.Fields(line)
+			if len(fields) == 0 || !strings.EqualFold(fields[0], "CMD") {
+				continue
+			}
+			var cmd []string
+			value := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), fields[0]))
+			if json.Unmarshal([]byte(value), &cmd) == nil && len(cmd) > 0 && cmd[0] == "" {
+				t.Errorf("images/%s: empty CMD executable prevents Microsandbox from creating the VM", p)
 			}
 		}
 	}

@@ -38,7 +38,7 @@ func (a *App) session(ctx context.Context, l layout.Layout, opts cli.Options) (i
 		exists = false
 	}
 	if exists {
-		recreate, err := a.confirmRecreateIfDrifted(ctx, l, ctr)
+		recreate, err := a.confirmRecreateIfDrifted(ctx, l, ctr.Mounts)
 		if err != nil {
 			return 0, err
 		}
@@ -79,18 +79,24 @@ func (a *App) runIn(ctx context.Context, l layout.Layout, opts cli.Options) (int
 	if opts.NoNetwork {
 		a.reportIsolation(ctx, name)
 	}
-	a.syncGitIdentity(ctx, l)
+	a.syncGitIdentity(ctx, l, a.Docker.ExecQuiet)
 	// A signal only fails the step it lands in, and those above carry on after
 	// a failure. Without this, an interrupted startup would end in a session.
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 
+	cmd, execOpts := a.sessionCommand(l, opts, "container")
+	return exitCode(a.Docker.Exec(ctx, a.stdio(), name, execOpts, cmd...))
+}
+
+func (a *App) sessionCommand(l layout.Layout, opts cli.Options, kind string) ([]string, docker.ExecOptions) {
+	name := l.ContainerName
 	execOpts := docker.ExecOptions{Interactive: true, TTY: !opts.NoTTY}
 	cmd := l.Spec.RunCmd
 	if opts.Command == cli.Shell {
 		cmd = []string{"bash"}
-		a.say("Opening bash shell inside %s container", name)
+		a.say("Opening bash shell inside %s %s", name, kind)
 	} else {
 		if opts.NoNetwork {
 			execOpts.Env = append(execOpts.Env, "PIPOD_NO_NETWORK=1")
@@ -98,23 +104,21 @@ func (a *App) runIn(ctx context.Context, l layout.Layout, opts cli.Options) (int
 		if opts.NoTTY {
 			execOpts.Env = append(execOpts.Env, "PIPOD_NO_TTY=1")
 		}
-		a.say("Starting a new %s session inside %s container", l.Spec.Label, name)
+		a.say("Starting a new %s session inside %s %s", l.Spec.Label, name, kind)
 	}
 	cmd = append(append([]string(nil), cmd...), opts.ExtraArgs...)
-	return exitCode(a.Docker.Exec(ctx, a.stdio(), name, execOpts, cmd...))
+	return cmd, execOpts
 }
 
-func (a *App) create(ctx context.Context, l layout.Layout, opts cli.Options) error {
-	name := l.ContainerName
+func (a *App) buildImage(ctx context.Context, l layout.Layout, noCache bool) error {
 	dockerfile, err := images.Dockerfile(l.Spec.Key)
 	if err != nil {
 		return err
 	}
-	a.say("Building a new container %s", name)
 	err = a.Docker.Build(ctx, a.Stderr, docker.BuildOptions{
 		Tag:        l.Spec.ImageTag,
 		Dockerfile: dockerfile,
-		NoCache:    opts.NoCache,
+		NoCache:    noCache,
 		// The image maps its user to these, so files written in the container
 		// are owned by the host user.
 		Args: []string{"HOST_UID=" + strconv.Itoa(a.UID), "HOST_GID=" + strconv.Itoa(a.GID)},
@@ -123,6 +127,15 @@ func (a *App) create(ctx context.Context, l layout.Layout, opts cli.Options) err
 		return fmt.Errorf("building image %s: %w", l.Spec.ImageTag, err)
 	}
 
+	return nil
+}
+
+func (a *App) create(ctx context.Context, l layout.Layout, opts cli.Options) error {
+	name := l.ContainerName
+	a.say("Building a new container %s", name)
+	if err := a.buildImage(ctx, l, opts.NoCache); err != nil {
+		return err
+	}
 	create := docker.CreateOptions{
 		Name:     name,
 		Image:    l.Spec.ImageTag,
@@ -132,6 +145,7 @@ func (a *App) create(ctx context.Context, l layout.Layout, opts cli.Options) err
 		Workdir:  layout.Workdir,
 	}
 	if opts.NoNetwork {
+		var err error
 		create.Network, create.AddHosts, err = a.isolatedNetwork(ctx)
 		if err != nil {
 			return err
@@ -236,13 +250,13 @@ func (a *App) stopIfIdle(ctx context.Context, name string) {
 // rather than passed as GIT_AUTHOR_*/GIT_COMMITTER_* because those would
 // override the config of any repo inside the container. The write itself
 // creates ~/.gitconfig, so this normally happens once per container.
-func (a *App) syncGitIdentity(ctx context.Context, l layout.Layout) {
+func (a *App) syncGitIdentity(ctx context.Context, l layout.Layout, quiet func(context.Context, string, ...string) bool) {
 	name := l.ContainerName
-	if a.Docker.ExecQuiet(ctx, name, "test", "-e", agent.ContainerHome+"/.gitconfig") {
+	if quiet(ctx, name, "test", "-e", agent.ContainerHome+"/.gitconfig") {
 		return
 	}
 	for _, setting := range a.GitIdentity(l.Workspace) {
-		if !a.Docker.ExecQuiet(ctx, name, "git", "config", "--global", setting.Key, setting.Value) {
+		if !quiet(ctx, name, "git", "config", "--global", setting.Key, setting.Value) {
 			if ctx.Err() == nil {
 				a.warn("warning: couldn't set the git identity inside %s.", name)
 			}

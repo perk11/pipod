@@ -1,7 +1,7 @@
 // Package app is pipod's orchestration: it turns parsed options into the
-// sequence of state preparation and Docker operations for each command. Docker
+// sequence of state preparation and runtime operations for each command. Docker, Microsandbox
 // and every other process it runs are reached through the fields of App, so
-// every flow can be exercised in-process with a fake Docker.
+// every flow can be exercised in-process with fake runtimes.
 package app
 
 import (
@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime/debug"
 	"syscall"
 	"time"
@@ -21,11 +22,14 @@ import (
 	"github.com/perk11/pipod/internal/docker"
 	"github.com/perk11/pipod/internal/hostenv"
 	"github.com/perk11/pipod/internal/layout"
+	"github.com/perk11/pipod/internal/microsandbox"
 	"github.com/perk11/pipod/internal/state"
 )
 
 type App struct {
-	Docker docker.Client
+	Docker   docker.Client
+	VM       *microsandbox.Client
+	EnsureVM func(context.Context) error
 	// DockerAvailable reports whether docker is installed.
 	DockerAvailable func() bool
 
@@ -116,6 +120,21 @@ func New() (*App, error) {
 	}, nil
 }
 
+// NewVM wires the managed Microsandbox runtime into the host environment.
+func NewVM() (*App, error) {
+	a, err := New()
+	if err != nil {
+		return nil, err
+	}
+	dir := microsandbox.RuntimeDir(layout.StateDir(a.Home))
+	runner := docker.CLI{Path: filepath.Join(dir, "msb")}
+	a.VM = &microsandbox.Client{Runner: runner, Log: a.Stderr}
+	a.EnsureVM = func(ctx context.Context) error {
+		return microsandbox.Install(ctx, dir, a.Stderr)
+	}
+	return a, nil
+}
+
 // A character device is close enough to a terminal: the ones that aren't,
 // like /dev/null, are at end of input, which declines whatever was asked.
 func isTerminal(f *os.File) bool {
@@ -134,21 +153,32 @@ func buildVersion() string {
 	return info.Main.Version
 }
 
+func (a *App) program() string {
+	if a.VM != nil {
+		return "pipod-vm"
+	}
+	return "pipod"
+}
+
 // Run executes pipod with the given arguments (without the program name) and
 // returns the process exit code.
 func (a *App) Run(ctx context.Context, args []string) int {
-	opts, err := cli.Parse(args)
+	name, usage, parse := a.program(), cli.Usage, cli.Parse
+	if a.VM != nil {
+		usage, parse = cli.VMUsage, cli.ParseVM
+	}
+	opts, err := parse(args)
 	if err != nil {
-		fmt.Fprintf(a.Stderr, "pipod: %v\n", err)
-		fmt.Fprint(a.Stderr, cli.Usage)
+		fmt.Fprintf(a.Stderr, "%s: %v\n", name, err)
+		fmt.Fprint(a.Stderr, usage)
 		return 1
 	}
 	if opts.Help {
-		fmt.Fprint(a.Stdout, cli.Usage)
+		fmt.Fprint(a.Stdout, usage)
 		return 0
 	}
 	if opts.Version {
-		fmt.Fprintf(a.Stdout, "pipod %s\n", a.Version)
+		fmt.Fprintf(a.Stdout, "%s %s\n", name, a.Version)
 		return 0
 	}
 	code, err := a.dispatch(ctx, opts)
@@ -163,7 +193,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		}
 		return 128 + int(syscall.SIGINT)
 	}
-	fmt.Fprintf(a.Stderr, "pipod: %v\n", err)
+	fmt.Fprintf(a.Stderr, "%s: %v\n", name, err)
 	var exit *docker.ExitError
 	if errors.As(err, &exit) {
 		return exit.Code
@@ -172,7 +202,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 }
 
 func (a *App) dispatch(ctx context.Context, opts cli.Options) (int, error) {
-	if !a.DockerAvailable() {
+	if a.VM == nil && !a.DockerAvailable() {
 		return 0, errors.New("Docker is not installed (or not on PATH). Please install Docker and try again.")
 	}
 	spec, ok := agent.Lookup(opts.Agent)
@@ -184,6 +214,12 @@ func (a *App) dispatch(ctx context.Context, opts cli.Options) (int, error) {
 		return 0, err
 	}
 	l := layout.New(a.Home, a.Workspace, spec, opts.NoNetwork)
+	if a.VM != nil {
+		if err := a.EnsureVM(ctx); err != nil {
+			return 0, fmt.Errorf("preparing Microsandbox: %w", err)
+		}
+		return a.runVM(ctx, l, opts)
+	}
 	switch opts.Command {
 	case cli.Stop:
 		return a.stop(ctx, l)
@@ -203,7 +239,7 @@ func (a *App) say(format string, args ...any) {
 }
 
 func (a *App) warn(format string, args ...any) {
-	fmt.Fprintf(a.Stderr, "pipod: "+format+"\n", args...)
+	fmt.Fprintf(a.Stderr, a.program()+": "+format+"\n", args...)
 }
 
 func (a *App) stdio() docker.Stdio {

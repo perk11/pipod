@@ -19,8 +19,8 @@ import (
 // recreate now. Recreating discards what was installed in the container, so
 // it takes someone at a terminal to say so: input from anywhere else is the
 // session's, and is neither read nor taken for consent.
-func (a *App) confirmRecreateIfDrifted(ctx context.Context, l layout.Layout, ctr docker.Container) (bool, error) {
-	missing, extra := mountDrift(l.Binds(isDir(l.OverrideDir)), ctr.Mounts, l.Manages)
+func (a *App) confirmRecreateIfDrifted(ctx context.Context, l layout.Layout, mounts []docker.Bind) (bool, error) {
+	missing, extra := mountDrift(l.Binds(isDir(l.OverrideDir)), mounts, l.Manages)
 	if len(missing) == 0 && len(extra) == 0 {
 		return false, nil
 	}
@@ -32,10 +32,14 @@ func (a *App) confirmRecreateIfDrifted(ctx context.Context, l layout.Layout, ctr
 	for _, m := range extra {
 		a.say("  extra mount: %s", m)
 	}
-	a.say("Recreating applies the new config but discards anything installed inside the container (apt/npm packages, etc.).")
+	kind := "container"
+	if a.VM != nil {
+		kind = "VM"
+	}
+	a.say("Recreating applies the new config but discards anything installed inside the %s (apt/npm packages, etc.).", kind)
 	if !a.StdinIsTerminal {
 		a.warn("warning: not asking whether to recreate %s, because stdin is not a terminal.", name)
-		a.say("Keeping %s; the new config will not take effect this run (use pipod -r to force).", name)
+		a.say("Keeping %s; the new config will not take effect this run (use %s -r to force).", name, a.program())
 		return false, nil
 	}
 	fmt.Fprintf(a.Stderr, "Recreate %s? (Y/n) ", name)
@@ -50,7 +54,7 @@ func (a *App) confirmRecreateIfDrifted(ctx context.Context, l layout.Layout, ctr
 	}
 	answer = strings.TrimSpace(answer)
 	if closed || strings.HasPrefix(answer, "n") || strings.HasPrefix(answer, "N") {
-		a.say("Keeping %s; the new config will not take effect this run (use pipod -r to force).", name)
+		a.say("Keeping %s; the new config will not take effect this run (use %s -r to force).", name, a.program())
 		return false, nil
 	}
 	return true, nil

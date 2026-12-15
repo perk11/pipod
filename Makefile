@@ -1,13 +1,20 @@
-.PHONY: build install test check
+.PHONY: build build-docker build-vm install install-docker install-vm test check
 
-# Builds ./pipod in the repo root, where the bash script used to live, so
-# existing aliases and symlinks keep working.
-build:
+build: build-docker build-vm
+
+build-docker:
 	go build -o pipod ./cmd/pipod
 
-# Installs pipod into $GOBIN (default ~/go/bin).
-install:
+build-vm:
+	go build -o pipod-vm ./cmd/pipod-vm
+
+install: install-docker install-vm
+
+install-docker:
 	go install ./cmd/pipod
+
+install-vm:
+	go install ./cmd/pipod-vm
 
 test:
 	go test ./...

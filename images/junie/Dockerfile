@@ -62,4 +62,3 @@ USER ubuntu
 WORKDIR /workspace
 
 ENTRYPOINT ["junie"]
-CMD [""]
