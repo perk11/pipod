@@ -13,7 +13,7 @@ This allows to use bypass permissions/yolo modes without worrying about the agen
 | Command | Environment                                                                          |
 | --- |--------------------------------------------------------------------------------------|
 | `pipod` | Docker container                                                                     |
-| `pipod-vm` | Local Linux VM using [Microsandbox](https://github.com/superradcompany/microsandbox) |
+| `pipod-vm` | [Microsandbox](https://github.com/superradcompany/microsandbox) VM                |
 
 Both commands mount the current directory at `/workspace`. Agents can edit or delete
 files in writable mounts. Use `-nn` to restrict guest networking to host services,
@@ -23,24 +23,22 @@ including local models reachable via `host.docker.internal`.
 
 Install Docker and [Go](https://go.dev/dl/) 1.24+. From the repository root, run
 `make` to build `./pipod` and `./pipod-vm`, or `make install` to install both in
-`GOBIN` (usually `~/go/bin`).
+`GOBIN` (usually `~/go/bin`). Make sure pipod/pipod-vm is in your $PATH.
 
-From your project directory, choose a runtime and agent.
+Then, `cd` to you project directory and run
 
 ```bash
-pipod                            # pi in Docker
-pipod-vm                         # pi in a VM
+pipod                            # pi session in Docker
+pipod-vm                         # pi session in a VM
 pipod claude bash                # shell in the Claude container
 pipod-vm claude bash             # shell in the Claude VM
-pipod-vm codex --no-tty -- --version
+pipod codex  -- --version        # pass --version to --codex
 pipod-vm junie -nn               # host-only network
 pipod-vm claude update
 pipod-vm claude stop
 ```
 
-
 Each project directory is assigned its own VM and/or Docker container (separate per agent).
-The current directory is then mounted at `/workspace`. 
 
 Starting another `pipod` instance reuses the existing container/VM for the requested agent/mode, so any installed packages persist between
 sessions. The container is automatically stopped (but kept on disk for reuse) once every session exits.
@@ -148,8 +146,9 @@ To override these defaults globally, set any of the following fields in `~/.pipo
 }
 ```
 
-Use a positive CPU count or `"all"`. Sizes take a whole number followed by `M` (MiB)
-or `G` (GiB). These defaults apply only when creating or replacing a VM.
+Use `"all"` to not limit CPUs (default). Sizes take a whole number followed by `M` (MiB)
+or `G` (GiB). Defaults from the config apply only when creating or replacing a VM.
+
 The following flags are specific to `pipod-vm` and override the defaults.
 
 ```bash
@@ -167,7 +166,7 @@ plus any flags you specify. Add `--no-cache` to skip the Docker build cache.
 ## About the Docker Images
 
 The Docker images are separate for each agent and are all based on Ubuntu 26.04 (with a plan to stick to Ubuntu LTS releases). 
-Both commands build images locally with Docker. Passwordless sudo is enabled in the container to make dependency installation
+`pipod` and `pipod-vm` run the same images. Both commands build images locally with Docker. Passwordless sudo is enabled in the container to make dependency installation
 simple.
 
 I chose Ubuntu over Alpine to make it easier to run many different projects without compatibility surprises.
@@ -185,23 +184,6 @@ there); use WSL.
 
 To clean up unused containers run `docker system prune`. You will lose any changes you made to the containers that are
 not running at the moment this command runs.
-
-## Tests
-
-pipod is covered by Go tests, with no dependencies beyond the Go toolchain. None of them need Docker.
-
-```bash
-make test    # go test ./...
-make check   # gofmt + go vet + tests
-```
-
-* Each package under `internal/` has unit tests next to its code.
-* `internal/app` tests every command flow (session, `bash`, `stop`, `update`, `--no-network`, container creation,
-  mount-drift detection) in-process against `internal/docker/dockertest`, an in-memory fake Docker that records
-  every invocation.
-* `cmd/pipod` runs the real compiled binary against `cmd/pipod/testdata/docker-mock`, a fake `docker` executable
-  placed first on `PATH`, to cover what the in-process tests bypass.
-
 
 ## Codex remote control
 
@@ -234,7 +216,7 @@ unauthenticated — then run `pipod junie` once and complete the login. Junie wr
 
 ## Limitations
 
-* The agent inside Docker container cannot run another Docker container.
+* VMs do not show host disk space correctly and can be slow to start on directories with a lot of files. This is currently a limitation of Microsandbox.
 * `--no-network` uses a separate container from the normal (Internet-enabled) one, so the two don't share installed
   packages - anything installed in one mode's container isn't visible in the other.
 * The container name is derived from the absolute workspace path, slugified. A collision is possible if two
@@ -244,11 +226,8 @@ unauthenticated — then run `pipod junie` once and complete the login. Junie wr
 
 ## Motivation
 
-While isolating an environment in a Docker container is a simple task in principle, this project aims to provide an
+While isolating an environment in a Docker container or VM is a simple task in principle, this project aims to provide an
 easy-to-use interface and handle the edge cases (container reuse, automatic stopping, and getting permissions right).
-
-Bash was chosen as the implementation language to avoid runtime dependencies, though I could see switching to something
-like Go if there is significant future development.
 
 ## Vibe Coding
 
