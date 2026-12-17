@@ -8,6 +8,8 @@ Run the [pi coding agent](https://github.com/earendil-works/pi),
 [Claude Code](https://code.claude.com/), [OpenAI Codex CLI](https://developers.openai.com/codex/cli),
 or [JetBrains Junie CLI](https://junie.jetbrains.com/) in a persistent isolated environment for each workspace and agent.
 
+This allows to use bypass permissions/yolo modes without worrying about the agent having access to more than a current project files.
+
 | Command | Environment                                                                          |
 | --- |--------------------------------------------------------------------------------------|
 | `pipod` | Docker container                                                                     |
@@ -16,9 +18,6 @@ or [JetBrains Junie CLI](https://junie.jetbrains.com/) in a persistent isolated 
 Both commands mount the current directory at `/workspace`. Agents can edit or delete
 files in writable mounts. Use `-nn` to restrict guest networking to host services,
 including local models reachable via `host.docker.internal`.
-
-This isolates the agent from the host system, which makes the execution of custom code or shell commands significantly safer.
-It is vastly more secure than sandbox method that rely on allowing or disallowing specific shell commands.
 
 ## Quick Start
 
